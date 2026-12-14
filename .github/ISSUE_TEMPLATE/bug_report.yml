@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Bug Report
+description: Report a tier mapping defect or CRI/Nomad translation bug in Boasaba.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve **Boasaba**! Please write bug reports in **English**.
+        If this involves a security vulnerability, stop and use **Private Vulnerability Reporting** per `SECURITY.md`.
+  - type: dropdown
+    id: module
+    attributes:
+      label: Affected Module
+      options:
+        - src/tier_mapper.rs (RuntimeClass & workload isolation rules)
+        - src/cri.rs (CRI -> quatiara.v0.CotisSpec bridge)
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction Steps
+      description: RuntimeClass request or ExternalSandboxRequest payload triggering the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Describe the expected rejection or CotisSpec output versus actual behavior.
+    validations:
+      required: true
+  - type: checkboxes
+    id: triage_checks
+    attributes:
+      label: Preflight Checks
+      options:
+        - label: I confirmed this is NOT an undisclosed security vulnerability (otherwise report privately per SECURITY.md).
+          required: true

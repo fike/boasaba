@@ -1,0 +1,7 @@
+{
+  "repo": "boasaba",
+  "scoped_rule_path": "src/AGENTS.md",
+  "cursor_rule_file": ".cursor/rules/adapter-crates.mdc",
+  "cursor_rule_glob": "src/**/*.rs,fuzz/**/*.rs,Cargo.toml",
+  "cursor_rule_desc": "Boasaba fail-closed tier mapping, MicroVM writeback, and decoupling rules"
+}

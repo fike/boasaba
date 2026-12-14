@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Feature or Bridge Proposal
+description: Propose a new external orchestrator adapter or RuntimeClass mapping in Boasaba.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Boasaba must remain decoupled from `ibitus-os` internals and consume only `quatiara` contracts.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement & Orchestrator Target
+      description: Specify the Kubernetes CRI / Nomad / custom scheduler integration goal.
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Mapping & Security Invariants
+      description: Explain how untrusted workloads, `io_uring`, and MicroVM write durability remain guarded.
+    validations:
+      required: true
