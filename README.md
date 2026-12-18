@@ -18,6 +18,8 @@ In strict compliance with [`ADR-0001`](../quatiara/docs/adr/ADR-0001-hybrid-four
 
 ## Fail-Closed Tier Mapping (`TierMapper::map`)
 
+![IbitusOS Fail-Closed Multi-Tier Cotis Admission and Isolation Architecture](./docs/assets/multi-tier-cotis-isolation.svg)
+
 | `runtime_class` | `WorkloadClass` | `quatiara::v0::CotisTier` | Security & Durability Guarantees |
 | :--- | :--- | :--- | :--- |
 | `ibitus-oci`, `youki` | `TrustedFirstParty` | `CotisTier::Oci` (`Oci`) | Refused when `trusted_workload == false` or `requires_io_uring == true` |
