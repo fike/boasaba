@@ -40,6 +40,7 @@ jobs:
         with:
           repository: fike/quatiara
           path: quatiara
+          ref: ${{ inputs.tag || github.ref_name }}
           persist-credentials: false
 
       - name: Install protoc
