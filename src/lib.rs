@@ -10,10 +10,16 @@ pub mod client;
 pub mod cri;
 pub mod tier_mapper;
 
-pub use client::{BoasabaClient, BoasabaClientError, BoasabaEndpoint, build_mtls_client_config};
+pub use client::{
+    BoasabaClient, BoasabaClientError, BoasabaEndpoint, MtlsClientMaterials, TransportError,
+    TransportTimeouts, build_mtls_client_config, expected_oquenad_spiffe,
+};
 pub use cri::{
     BridgeError, DefaultCriTranslator, ExternalMount, ExternalSandboxRequest, OrchestratorBridge,
+    TrustAttestationSigner, TrustedWorkloadVerifier,
 };
+pub use quatiara::v0::AllocateCotisRequest;
 pub use tier_mapper::{
-    MappedCotisSpec, MapperError, RuntimeClassRequest, TierMapper, WorkloadClass,
+    CotisTier, DiskCacheMode, MappedCotisSpec, MapperError, RuntimeClassRequest, TierMapper,
+    VerifiedTrustProof, WorkloadClass,
 };

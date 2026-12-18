@@ -7,6 +7,8 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+unmaintained = "all"
+unsound = "all"
 
 [licenses]
 version = 2
@@ -25,6 +27,10 @@ allow = [
     "CDLA-Permissive-2.0",
     "OpenSSL",
     "Unlicense",
+]
+exceptions = [
+    # Fuzzing-only harness dependency (`fuzz/Cargo.toml`); never compiled into release crates.
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
 ]
 
 [bans]

@@ -1,9 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed RuntimeClass to IbitusOS multi-tier Cotis mapper.
 
-use quatiara::v0::{CotisTier, DiskCacheMode};
+pub use quatiara::v0::{CotisTier, DiskCacheMode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Unforgeable proof produced only after verifying cryptographic Tier-1 workload provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedTrustProof(());
+
+impl VerifiedTrustProof {
+    pub(crate) const fn new() -> Self {
+        Self(())
+    }
+}
 
 /// Semantic workload trust & execution profile recognized by `boasaba`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,8 +34,10 @@ pub struct RuntimeClassRequest {
     /// External RuntimeClass identifier (e.g. `ibitus-oci`, `ibitus-firecracker`, `ibitus-ch`, `ibitus-wasi`).
     pub runtime_class: String,
     /// Whether the workload image and tenant are trusted first-party code.
+    #[serde(default)]
     pub trusted_workload: bool,
     /// Whether the workload requires Linux `io_uring` syscalls.
+    #[serde(default)]
     pub requires_io_uring: bool,
     /// Optional MicroVM disk cache durability mode requested by the caller.
     #[serde(default, with = "opt_disk_cache_serde")]
@@ -91,6 +103,9 @@ pub enum MapperError {
     /// Untrusted workload attempted to request Tier 1 shared-kernel OCI isolation.
     #[error("untrusted workloads are prohibited from Tier 1 OCI execution")]
     UntrustedWorkloadInOci,
+    /// Tier 1 OCI request declared `trusted_workload = true` without verified cryptographic attestation.
+    #[error("Tier 1 OCI requires cryptographically verified trusted_workload attestation")]
+    UnverifiedTrustedWorkload,
     /// `io_uring` workloads are barred from Tier 1 OCI and Tier 3 WASI and must run inside Tier 2 KVM MicroVMs.
     #[error("io_uring workloads cannot execute in Tier 1 OCI or Tier 3 WASI; use Tier 2 MicroVM")]
     IoUringRequiresMicrovm,
@@ -106,8 +121,16 @@ pub enum MapperError {
 pub struct TierMapper;
 
 impl TierMapper {
-    /// Validates and maps `req` into a `MappedCotisSpec` enforcing all IbitusOS security invariants.
+    /// Validates and maps `req` into a `MappedCotisSpec` without accepting unverified Tier 1 OCI trust claims.
     pub fn map(req: &RuntimeClassRequest) -> Result<MappedCotisSpec, MapperError> {
+        Self::map_verified(req, None)
+    }
+
+    /// Validates and maps `req` into a `MappedCotisSpec`, requiring `trust_proof` for Tier 1 OCI execution.
+    pub fn map_verified(
+        req: &RuntimeClassRequest,
+        trust_proof: Option<&VerifiedTrustProof>,
+    ) -> Result<MappedCotisSpec, MapperError> {
         if req.memory_max_bytes == 0 || req.pids_max == 0 {
             return Err(MapperError::InvalidResourceLimits);
         }
@@ -124,6 +147,9 @@ impl TierMapper {
             WorkloadClass::TrustedFirstParty => {
                 if !req.trusted_workload {
                     return Err(MapperError::UntrustedWorkloadInOci);
+                }
+                if trust_proof.is_none() {
+                    return Err(MapperError::UnverifiedTrustedWorkload);
                 }
                 if req.requires_io_uring {
                     return Err(MapperError::IoUringRequiresMicrovm);
@@ -178,32 +204,52 @@ mod tests {
 
     #[test]
     fn maps_all_four_tiers_and_enforces_microvm_writeback_default() {
-        let oci = TierMapper::map(&base_req("ibitus-oci")).unwrap();
-        assert_eq!(oci.workload_class, WorkloadClass::TrustedFirstParty);
-        assert_eq!(oci.tier, CotisTier::Oci);
+        let proof = VerifiedTrustProof::new();
+        for oci_alias in ["ibitus-oci", "youki"] {
+            assert_eq!(
+                TierMapper::map(&base_req(oci_alias)),
+                Err(MapperError::UnverifiedTrustedWorkload)
+            );
+            let oci = TierMapper::map_verified(&base_req(oci_alias), Some(&proof)).unwrap();
+            assert_eq!(oci.workload_class, WorkloadClass::TrustedFirstParty);
+            assert_eq!(oci.tier, CotisTier::Oci);
+            assert_eq!(oci.disk_cache_mode, DiskCacheMode::Unspecified);
+        }
 
-        let mut fc_req = base_req("ibitus-firecracker");
-        fc_req.trusted_workload = false;
-        fc_req.requires_io_uring = true;
-        let fc = TierMapper::map(&fc_req).unwrap();
-        assert_eq!(fc.workload_class, WorkloadClass::UntrustedEphemeral);
-        assert_eq!(fc.tier, CotisTier::MicrovmEphemeral);
-        assert_eq!(fc.disk_cache_mode, DiskCacheMode::Writeback);
+        for fc_alias in ["ibitus-firecracker", "firecracker"] {
+            let mut fc_req = base_req(fc_alias);
+            fc_req.trusted_workload = false;
+            fc_req.requires_io_uring = true;
+            let fc = TierMapper::map(&fc_req).unwrap();
+            assert_eq!(fc.workload_class, WorkloadClass::UntrustedEphemeral);
+            assert_eq!(fc.tier, CotisTier::MicrovmEphemeral);
+            assert_eq!(fc.disk_cache_mode, DiskCacheMode::Writeback);
+        }
 
-        let mut ch_req = base_req("cloud-hypervisor");
-        ch_req.disk_cache_mode = Some(DiskCacheMode::DirectSync);
-        let ch = TierMapper::map(&ch_req).unwrap();
-        assert_eq!(ch.workload_class, WorkloadClass::StatefulMultiTenant);
-        assert_eq!(ch.tier, CotisTier::MicrovmStateful);
-        assert_eq!(ch.disk_cache_mode, DiskCacheMode::DirectSync);
+        for ch_alias in ["ibitus-ch", "cloud-hypervisor"] {
+            let mut ch_req = base_req(ch_alias);
+            ch_req.disk_cache_mode = Some(DiskCacheMode::DirectSync);
+            let ch = TierMapper::map(&ch_req).unwrap();
+            assert_eq!(ch.workload_class, WorkloadClass::StatefulMultiTenant);
+            assert_eq!(ch.tier, CotisTier::MicrovmStateful);
+            assert_eq!(ch.disk_cache_mode, DiskCacheMode::DirectSync);
 
-        let wasi = TierMapper::map(&base_req("ibitus-wasi")).unwrap();
-        assert_eq!(wasi.workload_class, WorkloadClass::WasiCapability);
-        assert_eq!(wasi.tier, CotisTier::WasiCapability);
+            ch_req.disk_cache_mode = Some(DiskCacheMode::Writethrough);
+            let ch_wt = TierMapper::map(&ch_req).unwrap();
+            assert_eq!(ch_wt.disk_cache_mode, DiskCacheMode::Writethrough);
+        }
+
+        for wasi_alias in ["ibitus-wasi", "wasi-0.3"] {
+            let wasi = TierMapper::map(&base_req(wasi_alias)).unwrap();
+            assert_eq!(wasi.workload_class, WorkloadClass::WasiCapability);
+            assert_eq!(wasi.tier, CotisTier::WasiCapability);
+            assert_eq!(wasi.disk_cache_mode, DiskCacheMode::Unspecified);
+        }
     }
 
     #[test]
     fn rejects_unknown_untrusted_oci_io_uring_and_invalid_limits() {
+        let proof = VerifiedTrustProof::new();
         assert_eq!(
             TierMapper::map(&base_req("runc-legacy")),
             Err(MapperError::UnknownRuntimeClass("runc-legacy".to_owned()))
@@ -212,14 +258,14 @@ mod tests {
         let mut untrusted_oci = base_req("ibitus-oci");
         untrusted_oci.trusted_workload = false;
         assert_eq!(
-            TierMapper::map(&untrusted_oci),
+            TierMapper::map_verified(&untrusted_oci, Some(&proof)),
             Err(MapperError::UntrustedWorkloadInOci)
         );
 
         let mut io_uring_oci = base_req("ibitus-oci");
         io_uring_oci.requires_io_uring = true;
         assert_eq!(
-            TierMapper::map(&io_uring_oci),
+            TierMapper::map_verified(&io_uring_oci, Some(&proof)),
             Err(MapperError::IoUringRequiresMicrovm)
         );
 
@@ -243,6 +289,13 @@ mod tests {
             TierMapper::map(&zero_mem),
             Err(MapperError::InvalidResourceLimits)
         );
+
+        let mut zero_pids = base_req("ibitus-firecracker");
+        zero_pids.pids_max = 0;
+        assert_eq!(
+            TierMapper::map(&zero_pids),
+            Err(MapperError::InvalidResourceLimits)
+        );
     }
 
     #[test]
@@ -260,6 +313,13 @@ mod tests {
             let parsed: RuntimeClassRequest = serde_json::from_str(&raw).unwrap();
             assert_eq!(parsed, req);
         }
+
+        let minimal: RuntimeClassRequest = serde_json::from_str(
+            r#"{"runtime_class":"ibitus-wasi","memory_max_bytes":1024,"pids_max":4}"#,
+        )
+        .unwrap();
+        assert!(!minimal.trusted_workload);
+        assert!(!minimal.requires_io_uring);
 
         let mut req = base_req("ibitus-ch");
         req.disk_cache_mode = Some(DiskCacheMode::Writeback);

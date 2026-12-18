@@ -13,20 +13,21 @@ keywords = ["ibitusos", "cri", "orchestrator", "sandbox", "isolation"]
 categories = ["api-bindings", "virtualization"]
 
 [dependencies]
-hyper-util = { version = "0.1", features = ["tokio"] }
-quatiara = { path = "../quatiara", version = "0.1.0" }
+aws-lc-rs = "1.20"
+base64 = "0.22"
+quatiara = { path = "../quatiara", version = "0.1.0", default-features = false, features = ["client-transport"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std"] }
-rustls-pki-types = "1.16"
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
 tokio = { version = "1.45", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging"] }
 tonic = { version = "0.14", default-features = false, features = ["codegen", "router", "transport"] }
-tower = "0.5"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+rustls-pki-types = "1.16"
 serde_json = "1.0"
+tempfile = "3.20"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 
 [lints.rust]
