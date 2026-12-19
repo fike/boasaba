@@ -1,0 +1,1 @@
+{"runtime_class":"ibitus-ch","trusted_workload":false,"requires_io_uring":true,"disk_cache_mode":"writeback","memory_max_bytes":536870912,"pids_max":256,"cpu_quota_micros":200000,"cpu_period_micros":100000,"io_weight":300}

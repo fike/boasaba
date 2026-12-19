@@ -38,12 +38,12 @@ export default definePipeline({
     }),
     step("fmt", {
       command: ["cargo", "fmt", "--all", "--", "--check"],
-      inputs: ["Cargo.toml", "src/**/*.rs"],
+      inputs: ["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 60000 },
     }),
     step("check", {
       command: ["cargo", "check", "--workspace", "--message-format=json"],
-      inputs: ["Cargo.toml", "Cargo.lock", "src/**/*.rs"],
+      inputs: ["Cargo.toml", "Cargo.lock", "src/**/*.rs", "tests/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       ast_early_cutoff: { enabled: true, languages: ["rust"] },
       distiller: "cargo",
@@ -52,7 +52,7 @@ export default definePipeline({
     step("clippy", {
       depends_on: ["check"],
       command: ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
-      inputs: ["Cargo.toml", "Cargo.lock", "clippy.toml", "src/**/*.rs"],
+      inputs: ["Cargo.toml", "Cargo.lock", "clippy.toml", "src/**/*.rs", "tests/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 180000 },
@@ -75,7 +75,7 @@ export default definePipeline({
     step("test-unit", {
       depends_on: ["check"],
       command: ["cargo", "test", "--workspace", "--locked"],
-      inputs: ["Cargo.toml", "Cargo.lock", "src/**/*.rs"],
+      inputs: ["Cargo.toml", "Cargo.lock", "src/**/*.rs", "tests/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       flakiness: { retry_on_fail: true, max_retries: 1 },
       distiller: "cargo",
@@ -84,13 +84,18 @@ export default definePipeline({
     step("test-coverage", {
       depends_on: ["test-unit"],
       command: ["cargo", "llvm-cov", "--workspace", "--summary-only", "--fail-under-lines", "80"],
-      inputs: ["Cargo.toml", "Cargo.lock", "src/**/*.rs"],
+      inputs: ["Cargo.toml", "Cargo.lock", "src/**/*.rs", "tests/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
     }),
     step("deny-check", {
       command: ["cargo", "deny", "check"],
       inputs: ["Cargo.toml", "Cargo.lock", "deny.toml"],
+      resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
+    }),
+    step("deny-check-fuzz", {
+      command: ["cargo", "deny", "--manifest-path", "fuzz/Cargo.toml", "check"],
+      inputs: ["fuzz/Cargo.toml", "fuzz/Cargo.lock", "deny.toml"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
     }),
     step("sast-uirapia", {
@@ -105,6 +110,7 @@ export default definePipeline({
         "fuzz/Cargo.lock",
         "fuzz/fuzz_targets/**/*.rs",
         "src/**/*.rs",
+        "tests/**/*.rs",
         "src/AGENTS.md",
         "AGENTS.md",
         "CLAUDE.md",
@@ -124,7 +130,7 @@ export default definePipeline({
     // Stage: release
     step("release-check", {
       stage: "release",
-      depends_on: ["verify-agents", "shellcheck", "clippy", "rustdoc", "test-coverage", "deny-check", "sast-uirapia"],
+      depends_on: ["verify-agents", "shellcheck", "clippy", "rustdoc", "test-coverage", "deny-check", "deny-check-fuzz", "sast-uirapia"],
       cache_policy: "disabled",
       command: ["./scripts/release-check.sh"],
       inputs: [
@@ -159,6 +165,7 @@ export default definePipeline({
         ".sumex/**/*",
         ".github/**/*",
         "src/**/*.rs",
+        "tests/**/*.rs",
       ],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 180000 },
     }),
@@ -167,7 +174,7 @@ export default definePipeline({
       depends_on: ["test-unit"],
       cache_policy: "disabled",
       command: ["cargo", "mutants", "--in-place", "--no-shuffle", "--timeout", "30"],
-      inputs: ["Cargo.toml", "Cargo.lock", "src/**/*.rs"],
+      inputs: ["Cargo.toml", "Cargo.lock", "src/**/*.rs", "tests/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
     }),

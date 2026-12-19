@@ -12,6 +12,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+arbitrary = { version = "1", features = ["derive"] }
 boasaba = { path = ".." }
 libfuzzer-sys = "0.4"
 serde_json = "1.0"
