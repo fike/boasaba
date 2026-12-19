@@ -31,16 +31,7 @@ jobs:
       - name: Checkout boasaba
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: boasaba
           ref: ${{ inputs.tag || github.ref }}
-          persist-credentials: false
-
-      - name: Checkout sibling quatiara contracts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: fike/quatiara
-          path: quatiara
-          ref: ${{ inputs.tag || github.ref_name }}
           persist-credentials: false
 
       - name: Install protoc and cmake
@@ -52,11 +43,9 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Run locked unit tests
-        working-directory: boasaba
         run: cargo test --workspace --locked
 
       - name: Package deterministic adapter archive
-        working-directory: boasaba
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
@@ -88,7 +77,6 @@ jobs:
           echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
 
       - name: Generate CycloneDX 1.6 SBOM with VEX
-        working-directory: boasaba
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
@@ -106,8 +94,8 @@ jobs:
         with:
           name: boasaba-release-adapter
           path: |
-            boasaba/dist/*.tar.gz
-            boasaba/dist/*.cdx.json
+            dist/*.tar.gz
+            dist/*.cdx.json
           if-no-files-found: error
 
   publish:
