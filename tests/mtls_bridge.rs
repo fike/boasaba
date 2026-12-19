@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use boasaba::{
-    BoasabaClient, BoasabaClientError, BoasabaEndpoint, BridgeError, ExternalSandboxRequest,
-    MapperError, MtlsClientMaterials, RuntimeClassRequest, TransportTimeouts,
-    TrustAttestationSigner, build_mtls_client_config,
+    BoasabaClient, BoasabaClientError, BoasabaEndpoint, BridgeError, DefaultCriTranslator,
+    ExternalSandboxRequest, MapperError, MtlsClientMaterials, RuntimeClassRequest,
+    TransportTimeouts, TrustAttestationSigner, build_mtls_client_config,
 };
 use quatiara::v0::cotis_service_server::{CotisService, CotisServiceServer};
 use quatiara::v0::{
@@ -81,8 +81,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> Connected for MockTlsS
 struct MockCotisServer {
     records: Arc<Mutex<HashMap<String, CotisRecord>>>,
     alloc_calls: Arc<AtomicUsize>,
+    stop_calls: Arc<AtomicUsize>,
+    free_calls: Arc<AtomicUsize>,
+    rollback_seq: Arc<Mutex<Vec<&'static str>>>,
     fail_start: Arc<AtomicBool>,
     fail_free: Arc<AtomicBool>,
+    force_removed_false: Arc<AtomicBool>,
+    omit_start_cotis: Arc<AtomicBool>,
+    omit_stop_cotis: Arc<AtomicBool>,
 }
 
 #[tonic::async_trait]
@@ -113,6 +119,9 @@ impl CotisService for MockCotisServer {
         if self.fail_start.load(Ordering::SeqCst) {
             return Err(Status::internal("injected start failure"));
         }
+        if self.omit_start_cotis.load(Ordering::SeqCst) {
+            return Ok(Response::new(StartCotisResponse { cotis: None }));
+        }
         let mut guard = self.records.lock().unwrap();
         let rec = guard.get_mut(&req.into_inner().cotis_id).unwrap();
         rec.state = CotisState::Running as i32;
@@ -126,6 +135,11 @@ impl CotisService for MockCotisServer {
         &self,
         req: Request<StopCotisRequest>,
     ) -> Result<Response<StopCotisResponse>, Status> {
+        self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        self.rollback_seq.lock().unwrap().push("stop");
+        if self.omit_stop_cotis.load(Ordering::SeqCst) {
+            return Ok(Response::new(StopCotisResponse { cotis: None }));
+        }
         let mut guard = self.records.lock().unwrap();
         let rec = guard.get_mut(&req.into_inner().cotis_id).unwrap();
         rec.state = CotisState::Stopped as i32;
@@ -152,8 +166,13 @@ impl CotisService for MockCotisServer {
         &self,
         req: Request<FreeCotisRequest>,
     ) -> Result<Response<FreeCotisResponse>, Status> {
+        self.free_calls.fetch_add(1, Ordering::SeqCst);
+        self.rollback_seq.lock().unwrap().push("free");
         if self.fail_free.load(Ordering::SeqCst) {
             return Err(Status::internal("injected free rollback failure"));
+        }
+        if self.force_removed_false.load(Ordering::SeqCst) {
+            return Ok(Response::new(FreeCotisResponse { removed: false }));
         }
         let removed = self
             .records
@@ -333,6 +352,9 @@ fn signed_oci_sandbox(signer: &TrustAttestationSigner, id: &str) -> ExternalSand
             disk_cache_mode: None,
             memory_max_bytes: 32 * 1024 * 1024,
             pids_max: 32,
+            cpu_quota_micros: None,
+            cpu_period_micros: None,
+            io_weight: None,
         },
         workload_spiffe_uri: Some(format!("spiffe://ibitus.internal/workload/{id}")),
         mounts: vec![],
@@ -365,7 +387,57 @@ async fn boasaba_client_drives_signed_lifecycle_spiffe_pinning_uds_and_rollback(
             .unwrap();
     let client = unsigned_client
         .clone()
+        .with_translator(
+            DefaultCriTranslator::new()
+                .with_expected_trust_domain("ibitus.internal")
+                .unwrap(),
+        )
         .with_trust_verifier(verifier.clone());
+
+    // with_trust_verifier preserves expected_trust_domain configured via with_translator.
+    let mut wrong_domain_sandbox = signed_oci_sandbox(&signer, "cri-bad-domain");
+    wrong_domain_sandbox.workload_spiffe_uri =
+        Some("spiffe://evil.internal/workload/cri-bad-domain".to_owned());
+    wrong_domain_sandbox.trust_attestation_b64 = Some(signer.sign(&wrong_domain_sandbox).unwrap());
+    assert!(matches!(
+        client.run_pod_sandbox(&wrong_domain_sandbox).await,
+        Err(BoasabaClientError::Translation(
+            BridgeError::UntrustedSpiffeDomain { .. }
+        ))
+    ));
+    assert!(
+        unsigned_client
+            .clone()
+            .with_expected_trust_domain("bad domain")
+            .is_err()
+    );
+    assert!(
+        unsigned_client
+            .clone()
+            .with_expected_trust_domain("ibitus.internal")
+            .is_ok()
+    );
+    assert_eq!(svc.alloc_calls.load(Ordering::SeqCst), 0);
+
+    // Invalid / reserved sandbox IDs rejected client-side on stop and remove with zero RPCs.
+    for bad_id in ["", "oquenad", "root", "../x"] {
+        let stop_before = svc.stop_calls.load(Ordering::SeqCst);
+        let free_before = svc.free_calls.load(Ordering::SeqCst);
+        assert!(matches!(
+            client.stop_pod_sandbox(bad_id, 1).await,
+            Err(BoasabaClientError::Translation(
+                BridgeError::MissingIdentifier | BridgeError::InvalidSandboxId(_)
+            ))
+        ));
+        assert!(matches!(
+            client.remove_pod_sandbox(bad_id).await,
+            Err(BoasabaClientError::Translation(
+                BridgeError::MissingIdentifier | BridgeError::InvalidSandboxId(_)
+            ))
+        ));
+        assert_eq!(svc.stop_calls.load(Ordering::SeqCst), stop_before);
+        assert_eq!(svc.free_calls.load(Ordering::SeqCst), free_before);
+    }
 
     // Unsigned / verifier-less client rejects Tier 1 OCI BEFORE touching server.
     let mut unsigned_sandbox = signed_oci_sandbox(&signer, "cri-unsigned");
@@ -406,13 +478,23 @@ async fn boasaba_client_drives_signed_lifecycle_spiffe_pinning_uds_and_rollback(
     assert!(!client.remove_pod_sandbox("cri-pod-01").await.unwrap());
     assert!(client.list_pod_sandboxes().await.unwrap().is_empty());
 
-    // 2. Atomic rollback when start_cotis fails -> FreeCotis cleans up allocated Cotis.
+    // 2. Atomic rollback when start_cotis fails -> StopCotis before FreeCotis cleans up.
+    svc.rollback_seq.lock().unwrap().clear();
     svc.fail_start.store(true, Ordering::SeqCst);
     assert!(matches!(
         client.run_pod_sandbox(&sandbox).await,
         Err(BoasabaClientError::Rpc(_))
     ));
+    assert_eq!(*svc.rollback_seq.lock().unwrap(), vec!["stop", "free"]);
     assert!(client.list_pod_sandboxes().await.unwrap().is_empty());
+
+    // When FreeCotis reports removed=false -> returns explicit RollbackFailed error.
+    svc.force_removed_false.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        client.run_pod_sandbox(&sandbox).await,
+        Err(BoasabaClientError::RollbackFailed { .. })
+    ));
+    svc.force_removed_false.store(false, Ordering::SeqCst);
 
     // When compensation also fails -> returns explicit RollbackFailed error.
     svc.fail_free.store(true, Ordering::SeqCst);
@@ -420,6 +502,22 @@ async fn boasaba_client_drives_signed_lifecycle_spiffe_pinning_uds_and_rollback(
         client.run_pod_sandbox(&sandbox).await,
         Err(BoasabaClientError::RollbackFailed { .. })
     ));
+    svc.fail_free.store(false, Ordering::SeqCst);
+    svc.fail_start.store(false, Ordering::SeqCst);
+
+    // Omitted cotis record on StartCotis / StopCotis returns explicit MissingRecord error.
+    svc.omit_start_cotis.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        client.run_pod_sandbox(&sandbox).await,
+        Err(BoasabaClientError::MissingRecord { rpc: "StartCotis" })
+    ));
+    svc.omit_start_cotis.store(false, Ordering::SeqCst);
+    svc.omit_stop_cotis.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        client.stop_pod_sandbox("cri-pod-01", 1).await,
+        Err(BoasabaClientError::MissingRecord { rpc: "StopCotis" })
+    ));
+    svc.omit_stop_cotis.store(false, Ordering::SeqCst);
 
     // 3. SPIFFE SAN pinning blocks impostor service cert & wrong trust domain.
     let (impostor_addr, _h2) = spawn_tcp_mock(pki.impostor_tls, MockCotisServer::default()).await;

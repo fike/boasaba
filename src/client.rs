@@ -33,13 +33,19 @@ pub enum BoasabaClientError {
     /// `quatiara.v0.CotisService` returned an error status.
     #[error("gRPC error: {0}")]
     Rpc(#[from] tonic::Status),
-    /// Starting the allocated Cotis failed and compensating deallocation also failed.
+    /// Starting the allocated Cotis failed and compensating cleanup also failed.
     #[error("start failed ({start_error}); rollback FreeCotis also failed ({rollback_error})")]
     RollbackFailed {
         /// Underlying failure returned by `StartCotis`.
         start_error: tonic::Status,
         /// Failure returned while trying to deallocate the leaked Cotis.
         rollback_error: tonic::Status,
+    },
+    /// Server returned an OK response omitting the expected `cotis` record.
+    #[error("gRPC protocol error: {rpc} response omitted cotis record")]
+    MissingRecord {
+        /// RPC name whose response omitted `cotis`.
+        rpc: &'static str,
     },
 }
 
@@ -79,11 +85,21 @@ impl BoasabaClient {
         })
     }
 
-    /// Configures a Tier-1 Ed25519 trust verifier for `run_pod_sandbox`.
+    /// Configures a Tier-1 Ed25519 trust verifier for `run_pod_sandbox`, preserving all other
+    /// translator settings (such as `expected_trust_domain`).
     #[must_use]
     pub fn with_trust_verifier(mut self, verifier: TrustedWorkloadVerifier) -> Self {
-        self.translator = DefaultCriTranslator::with_trust_verifier(verifier);
+        self.translator = self.translator.with_verifier(verifier);
         self
+    }
+
+    /// Pins the required SPIFFE trust domain on the underlying translator.
+    pub fn with_expected_trust_domain(
+        mut self,
+        trust_domain: impl Into<String>,
+    ) -> Result<Self, BoasabaClientError> {
+        self.translator = self.translator.with_expected_trust_domain(trust_domain)?;
+        Ok(self)
     }
 
     /// Overrides the sandbox translator used by `run_pod_sandbox`.
@@ -93,7 +109,8 @@ impl BoasabaClient {
         self
     }
 
-    /// Translates `sandbox`, allocates the Cotis, and starts it (rolling back allocation if start fails).
+    /// Translates `sandbox`, allocates the Cotis, and starts it (attempting best-effort `StopCotis`
+    /// before `FreeCotis` on start failure and checking `removed == true`).
     pub async fn run_pod_sandbox(
         &self,
         sandbox: &ExternalSandboxRequest,
@@ -112,15 +129,33 @@ impl BoasabaClient {
             })
             .await
         {
-            Ok(resp) => Ok(resp.into_inner().cotis.unwrap_or_default()),
+            Ok(resp) => resp
+                .into_inner()
+                .cotis
+                .ok_or(BoasabaClientError::MissingRecord { rpc: "StartCotis" }),
             Err(start_err) => {
-                if let Err(rollback_err) = client.free_cotis(FreeCotisRequest { cotis_id }).await {
-                    return Err(BoasabaClientError::RollbackFailed {
+                // Best-effort stop first in case StartCotis timed out after starting the Cotis.
+                let _ = client
+                    .stop_cotis(StopCotisRequest {
+                        cotis_id: cotis_id.clone(),
+                        grace_seconds: 1,
+                    })
+                    .await;
+                match client.free_cotis(FreeCotisRequest { cotis_id }).await {
+                    Err(rollback_err) => Err(BoasabaClientError::RollbackFailed {
                         start_error: start_err,
                         rollback_error: rollback_err,
-                    });
+                    }),
+                    Ok(resp) if !resp.get_ref().removed => {
+                        Err(BoasabaClientError::RollbackFailed {
+                            start_error: start_err,
+                            rollback_error: tonic::Status::internal(
+                                "rollback FreeCotis reported removed=false",
+                            ),
+                        })
+                    }
+                    Ok(_) => Err(BoasabaClientError::Rpc(start_err)),
                 }
-                Err(BoasabaClientError::Rpc(start_err))
             }
         }
     }
@@ -131,6 +166,7 @@ impl BoasabaClient {
         sandbox_id: &str,
         grace_seconds: u32,
     ) -> Result<CotisRecord, BoasabaClientError> {
+        crate::cri::validate_sandbox_id(sandbox_id)?;
         let resp = CotisServiceClient::new(self.channel.clone())
             .stop_cotis(StopCotisRequest {
                 cotis_id: sandbox_id.to_owned(),
@@ -138,11 +174,13 @@ impl BoasabaClient {
             })
             .await?
             .into_inner();
-        Ok(resp.cotis.unwrap_or_default())
+        resp.cotis
+            .ok_or(BoasabaClientError::MissingRecord { rpc: "StopCotis" })
     }
 
     /// Removes a stopped sandbox via `CotisService.FreeCotis`.
     pub async fn remove_pod_sandbox(&self, sandbox_id: &str) -> Result<bool, BoasabaClientError> {
+        crate::cri::validate_sandbox_id(sandbox_id)?;
         let resp = CotisServiceClient::new(self.channel.clone())
             .free_cotis(FreeCotisRequest {
                 cotis_id: sandbox_id.to_owned(),

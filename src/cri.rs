@@ -45,10 +45,8 @@ const MAX_ENV_KEY_BYTES: usize = 256;
 const MAX_ENV_VALUE_BYTES: usize = 8192;
 const MAX_MOUNTS: usize = 64;
 
-/// System Cotis names and privileged node aliases reserved by IbitusOS.
-pub const SYSTEM_COTIS_NAMES: &[&str] = &[
-    "ipisd", "arond", "oquenad", "ocad", "pisand", "maiand", "pisasud", "host", "system",
-];
+/// System Cotis names and privileged node aliases shared with `quatiara`.
+pub use quatiara::{RESERVED_COTIS_NAMES, SYSTEM_COTIS_NAMES};
 
 /// Executable basenames unconditionally prohibited inside Cotis commands regardless of path prefix.
 pub const FORBIDDEN_BASENAMES: &[&str] = &[
@@ -234,6 +232,14 @@ pub enum BridgeError {
     /// Workload SPIFFE ID path is outside `/workload/...`.
     #[error("workload SPIFFE path '{0}' must be under '/workload/<id>'")]
     InvalidSpiffePath(String),
+    /// Workload SPIFFE ID trust domain does not match the translator's pinned domain.
+    #[error("workload SPIFFE trust domain mismatch: expected '{expected}', got '{actual}'")]
+    UntrustedSpiffeDomain {
+        /// Expected trust domain configured on the translator.
+        expected: String,
+        /// Trust domain carried by the workload SPIFFE URI.
+        actual: String,
+    },
     /// Cryptographic provenance attestation for Tier 1 OCI is missing or invalid.
     #[error("invalid Tier-1 trust attestation: {0}")]
     InvalidTrustAttestation(String),
@@ -371,6 +377,27 @@ pub fn canonical_trust_payload(
     payload.extend_from_slice(&req.runtime.pids_max.to_le_bytes());
     payload.push(u8::from(req.runtime.requires_io_uring));
     payload.push(disk_cache_mode_tag(req.runtime.disk_cache_mode));
+    match req.runtime.cpu_quota_micros {
+        Some(v) => {
+            payload.push(1);
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        None => payload.push(0),
+    }
+    match req.runtime.cpu_period_micros {
+        Some(v) => {
+            payload.push(1);
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        None => payload.push(0),
+    }
+    match req.runtime.io_weight {
+        Some(v) => {
+            payload.push(1);
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        None => payload.push(0),
+    }
     Ok(payload)
 }
 
@@ -778,6 +805,7 @@ pub trait OrchestratorBridge {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DefaultCriTranslator {
     trust_verifier: Option<TrustedWorkloadVerifier>,
+    expected_trust_domain: Option<String>,
 }
 
 impl DefaultCriTranslator {
@@ -786,6 +814,7 @@ impl DefaultCriTranslator {
     pub const fn new() -> Self {
         Self {
             trust_verifier: None,
+            expected_trust_domain: None,
         }
     }
 
@@ -794,8 +823,47 @@ impl DefaultCriTranslator {
     pub fn with_trust_verifier(verifier: TrustedWorkloadVerifier) -> Self {
         Self {
             trust_verifier: Some(verifier),
+            expected_trust_domain: None,
         }
     }
+
+    /// Configures or replaces the provenance verifier while preserving all other settings.
+    #[must_use]
+    pub fn with_verifier(mut self, verifier: TrustedWorkloadVerifier) -> Self {
+        self.trust_verifier = Some(verifier);
+        self
+    }
+
+    /// Pins the required SPIFFE trust domain for all `workload_spiffe_uri` values.
+    pub fn with_expected_trust_domain(
+        mut self,
+        trust_domain: impl Into<String>,
+    ) -> Result<Self, BridgeError> {
+        let trust_domain = trust_domain.into();
+        if trust_domain.contains('/') || trust_domain.contains('?') || trust_domain.contains('#') {
+            return Err(BridgeError::Spiffe(SpiffeError::InvalidTrustDomain(
+                trust_domain,
+            )));
+        }
+        let parsed = SpiffeId::parse(&format!("spiffe://{trust_domain}/workload/check"))?;
+        if parsed.trust_domain() != trust_domain {
+            return Err(BridgeError::Spiffe(SpiffeError::InvalidTrustDomain(
+                trust_domain,
+            )));
+        }
+        self.expected_trust_domain = Some(trust_domain);
+        Ok(self)
+    }
+}
+
+pub(crate) fn validate_sandbox_id(sandbox_id: &str) -> Result<(), BridgeError> {
+    if sandbox_id.trim().is_empty() {
+        return Err(BridgeError::MissingIdentifier);
+    }
+    if !is_valid_sandbox_id(sandbox_id) || RESERVED_COTIS_NAMES.contains(&sandbox_id) {
+        return Err(BridgeError::InvalidSandboxId(sandbox_id.to_owned()));
+    }
+    Ok(())
 }
 
 fn is_valid_sandbox_id(id: &str) -> bool {
@@ -959,13 +1027,9 @@ impl OrchestratorBridge for DefaultCriTranslator {
         &self,
         req: &ExternalSandboxRequest,
     ) -> Result<AllocateCotisRequest, BridgeError> {
-        if req.sandbox_id.trim().is_empty() || req.image_ref.trim().is_empty() {
+        validate_sandbox_id(&req.sandbox_id)?;
+        if req.image_ref.trim().is_empty() {
             return Err(BridgeError::MissingIdentifier);
-        }
-        if !is_valid_sandbox_id(&req.sandbox_id)
-            || SYSTEM_COTIS_NAMES.contains(&req.sandbox_id.as_str())
-        {
-            return Err(BridgeError::InvalidSandboxId(req.sandbox_id.clone()));
         }
         validate_image_ref(&req.image_ref)?;
         validate_command(&req.command)?;
@@ -974,6 +1038,14 @@ impl OrchestratorBridge for DefaultCriTranslator {
         let workload_spiffe_id = match req.workload_spiffe_uri.as_deref() {
             Some(uri) => {
                 let parsed = SpiffeId::parse(uri)?;
+                if let Some(expected) = &self.expected_trust_domain
+                    && parsed.trust_domain() != expected
+                {
+                    return Err(BridgeError::UntrustedSpiffeDomain {
+                        expected: expected.clone(),
+                        actual: parsed.trust_domain().to_owned(),
+                    });
+                }
                 if !parsed
                     .path()
                     .strip_prefix("/workload/")
@@ -1028,10 +1100,10 @@ impl OrchestratorBridge for DefaultCriTranslator {
                 env: req.env.clone(),
                 limits: Some(ResourceLimits {
                     memory_max_bytes: req.runtime.memory_max_bytes,
-                    cpu_quota_micros: 100_000,
-                    cpu_period_micros: 100_000,
+                    cpu_quota_micros: mapped.cpu_quota_micros,
+                    cpu_period_micros: mapped.cpu_period_micros,
                     pids_max: req.runtime.pids_max,
-                    io_weight: 100,
+                    io_weight: u64::from(mapped.io_weight),
                 }),
                 mounts,
                 trusted_workload: verified_proof.is_some(),
@@ -1066,6 +1138,9 @@ mod tests {
                 disk_cache_mode: None,
                 memory_max_bytes: 2 * 1024 * 1024 * 1024,
                 pids_max: 512,
+                cpu_quota_micros: None,
+                cpu_period_micros: None,
+                io_weight: None,
             },
             workload_spiffe_uri: Some("spiffe://ibitus.internal/workload/pg-01".to_owned()),
             mounts: vec![
@@ -1161,6 +1236,9 @@ mod tests {
                 disk_cache_mode: None,
                 memory_max_bytes: 64 * 1024 * 1024,
                 pids_max: 32,
+                cpu_quota_micros: None,
+                cpu_period_micros: None,
+                io_weight: None,
             },
             workload_spiffe_uri: Some("spiffe://ibitus.internal/workload/probe".to_owned()),
             mounts: vec![ExternalMount {
@@ -1362,7 +1440,7 @@ mod tests {
             Err(BridgeError::MissingIdentifier)
         );
 
-        // Reserved System Cotis names and bad sandbox_id characters/lengths.
+        // Reserved Cotis names (shared with quatiara::RESERVED_COTIS_NAMES) and bad IDs.
         for bad_id in [
             "ipisd",
             "arond",
@@ -1371,8 +1449,12 @@ mod tests {
             "pisand",
             "maiand",
             "pisasud",
+            "root",
             "host",
             "system",
+            "workloads",
+            "ntpd-rs",
+            "admin",
             "UPPER",
             "bad/slash",
             "bad..dot",
@@ -1628,5 +1710,47 @@ mod tests {
             translator.translate_allocate(&wasi_dax),
             Err(BridgeError::InvalidMount(_))
         ));
+    }
+
+    #[test]
+    fn pins_trust_domain_preserves_settings_and_propagates_cpu_io_limits() {
+        let signer = TrustAttestationSigner::generate().unwrap();
+        let verifier = signer.verifier().unwrap();
+        let translator = DefaultCriTranslator::new()
+            .with_expected_trust_domain("ibitus.internal")
+            .unwrap()
+            .with_verifier(verifier);
+
+        // Invalid trust domains fail closed.
+        for bad_domain in ["", "ibitus.internal/path", "not a domain", "a.internal?x=1"] {
+            assert!(
+                DefaultCriTranslator::new()
+                    .with_expected_trust_domain(bad_domain)
+                    .is_err()
+            );
+        }
+
+        // Cross-domain workload SPIFFE ID rejected even with otherwise valid request.
+        let mut wrong_domain = sample_microvm_request();
+        wrong_domain.workload_spiffe_uri = Some("spiffe://evil.internal/workload/pg-01".to_owned());
+        assert!(matches!(
+            translator.translate_allocate(&wrong_domain),
+            Err(BridgeError::UntrustedSpiffeDomain { .. })
+        ));
+
+        // Matching domain succeeds and propagates custom bounded CPU/IO limits.
+        let mut custom = sample_microvm_request();
+        custom.runtime.cpu_quota_micros = Some(200_000);
+        custom.runtime.cpu_period_micros = Some(100_000);
+        custom.runtime.io_weight = Some(400);
+        let spec = translator
+            .translate_allocate(&custom)
+            .unwrap()
+            .spec
+            .unwrap();
+        let limits = spec.limits.unwrap();
+        assert_eq!(limits.cpu_quota_micros, 200_000);
+        assert_eq!(limits.cpu_period_micros, 100_000);
+        assert_eq!(limits.io_weight, 400);
     }
 }
