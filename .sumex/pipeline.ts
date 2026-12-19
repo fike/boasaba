@@ -62,7 +62,7 @@ export default definePipeline({
     }),
     step("fuzz-clippy", {
       command: ["cargo", "clippy", "--manifest-path", "fuzz/Cargo.toml", "--bins", "--", "-D", "warnings"],
-      inputs: ["Cargo.toml", "Cargo.lock", "fuzz/Cargo.toml", "fuzz/fuzz_targets/**/*.rs", "src/**/*.rs"],
+      inputs: ["Cargo.toml", "Cargo.lock", "fuzz/Cargo.toml", "fuzz/Cargo.lock", "fuzz/fuzz_targets/**/*.rs", "src/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
       resources: { vcpus: 2, memory_mb: 2048, timeout_ms: 180000 },
@@ -212,7 +212,7 @@ export default definePipeline({
         "COSIGN_KEY",
         "COSIGN_PASSWORD",
       ],
-      command: ["./scripts/package-release.sh"],
+      command: ["./scripts/package-release.sh", "--offline"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
