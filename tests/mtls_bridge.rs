@@ -321,7 +321,9 @@ async fn spawn_tcp_mock(
 fn signed_oci_sandbox(signer: &TrustAttestationSigner, id: &str) -> ExternalSandboxRequest {
     let mut sandbox = ExternalSandboxRequest {
         sandbox_id: id.to_owned(),
-        image_ref: "oci://local/probe".to_owned(),
+        image_ref:
+            "oci://local/probe@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
         command: vec!["/usr/libexec/ibitus/ibitus-cotis-probe".to_owned()],
         env: HashMap::new(),
         runtime: RuntimeClassRequest {
@@ -336,7 +338,7 @@ fn signed_oci_sandbox(signer: &TrustAttestationSigner, id: &str) -> ExternalSand
         mounts: vec![],
         trust_attestation_b64: None,
     };
-    sandbox.trust_attestation_b64 = Some(signer.sign(&sandbox));
+    sandbox.trust_attestation_b64 = Some(signer.sign(&sandbox).unwrap());
     sandbox
 }
 
@@ -361,7 +363,9 @@ async fn boasaba_client_drives_signed_lifecycle_spiffe_pinning_uds_and_rollback(
         BoasabaClient::connect(&ep, cli_tls.clone(), None, TransportTimeouts::default())
             .await
             .unwrap();
-    let client = unsigned_client.clone().with_trust_verifier(verifier);
+    let client = unsigned_client
+        .clone()
+        .with_trust_verifier(verifier.clone());
 
     // Unsigned / verifier-less client rejects Tier 1 OCI BEFORE touching server.
     let mut unsigned_sandbox = signed_oci_sandbox(&signer, "cri-unsigned");

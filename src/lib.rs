@@ -15,8 +15,11 @@ pub use client::{
     TransportTimeouts, build_mtls_client_config, expected_oquenad_spiffe,
 };
 pub use cri::{
-    BridgeError, DefaultCriTranslator, ExternalMount, ExternalSandboxRequest, OrchestratorBridge,
-    TrustAttestationSigner, TrustedWorkloadVerifier,
+    BridgeError, DEFAULT_ATTESTATION_KEY_ID, DEFAULT_ATTESTATION_SCOPE, DEFAULT_ATTESTATION_TTL_MS,
+    DEFAULT_MAX_ATTESTATION_TTL_MS, DEFAULT_MAX_CLOCK_SKEW_MS, DefaultCriTranslator, ExternalMount,
+    ExternalSandboxRequest, OrchestratorBridge, READ_ONLY_MOUNT_SOURCE_PREFIXES,
+    TRUST_ATTESTATION_ENVELOPE_VERSION, TrustAttestationEnvelope, TrustAttestationSigner,
+    TrustedWorkloadVerifier, is_digest_pinned_image_ref,
 };
 pub use quatiara::v0::AllocateCotisRequest;
 pub use tier_mapper::{
