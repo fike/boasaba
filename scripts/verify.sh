@@ -161,6 +161,16 @@ if [[ "$REPO_ID" == "ibitus-os" ]]; then
   fi
 fi
 
+if [[ -f scripts/package-release.sh ]]; then
+  ./scripts/package-release.sh --dry-run
+fi
+if [[ -f scripts/run-scorecard.sh ]]; then
+  ./scripts/run-scorecard.sh --dry-run
+fi
+if [[ -f scripts/upload-sarif.sh ]]; then
+  ./scripts/upload-sarif.sh --dry-run
+fi
+
 echo "==> [${REPO_ID}] Step 5/5: Uirapia AppSec scan"
 if [[ "$SKIP_UIRAPIA" -eq 1 ]]; then
   echo "[info] --skip-uirapia set; skipped AppSec scan"
