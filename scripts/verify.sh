@@ -161,14 +161,21 @@ if [[ "$REPO_ID" == "ibitus-os" ]]; then
   fi
 fi
 
-if [[ -f scripts/package-release.sh ]]; then
-  ./scripts/package-release.sh --dry-run
-fi
 if [[ -f scripts/run-scorecard.sh ]]; then
   ./scripts/run-scorecard.sh --dry-run
 fi
-if [[ -f scripts/upload-sarif.sh ]]; then
-  ./scripts/upload-sarif.sh --dry-run
+if [[ "${SKIP_UIRAPIA:-0}" -eq 0 ]] && command -v uirapia >/dev/null 2>&1; then
+  if [[ -f scripts/package-release.sh ]]; then
+    ./scripts/package-release.sh --dry-run
+  fi
+  if [[ -f scripts/upload-sarif.sh ]]; then
+    ./scripts/upload-sarif.sh --dry-run
+  fi
+elif [[ "$STRICT" -eq 1 && "${SKIP_UIRAPIA:-0}" -eq 0 ]]; then
+  echo "ERROR: uirapia not found on PATH (--strict)" >&2
+  exit 1
+else
+  echo "[info] skipping package-release/upload-sarif --dry-run (uirapia unavailable or --skip-uirapia)"
 fi
 
 echo "==> [${REPO_ID}] Step 5/5: Uirapia AppSec scan"
