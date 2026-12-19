@@ -28,9 +28,12 @@ export default definePipeline({
     step("shellcheck", {
       command: [
         "shellcheck",
+        "scripts/package-release.sh",
         "scripts/release-check.sh",
+        "scripts/run-scorecard.sh",
         "scripts/sync-agents.sh",
         "scripts/test-sync-agents.sh",
+        "scripts/upload-sarif.sh",
         "scripts/verify.sh",
       ],
       inputs: ["scripts/*.sh"],
@@ -99,7 +102,8 @@ export default definePipeline({
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
     }),
     step("sast-uirapia", {
-      command: ["uirapia", "scan", ".", "--git-history=auto"],
+      command: ["uirapia", "scan", ".", "--format", "sarif", "--git-history=auto"],
+      distiller: "sarif",
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -126,11 +130,58 @@ export default definePipeline({
       ],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
     }),
+    step("ossf-scorecard-pr", {
+      command: ["./scripts/run-scorecard.sh", "--local-only", "--offline"],
+      inputs: [
+        "LICENSE",
+        "SECURITY.md",
+        ".github/dependabot.yml",
+        ".github/workflows/**",
+        ".sumex/pipeline.ts",
+        "scripts/run-scorecard.sh",
+      ],
+      resources: { vcpus: 2, memory_mb: 2048, timeout_ms: 180000 },
+    }),
+
+    // Stage: post_merge
+    step("upload-sarif-uirapia", {
+      stage: "post_merge",
+      isolation: "ephemeral_vm",
+      depends_on: ["sast-uirapia"],
+      cache_policy: "disabled",
+      env_allowlist: [
+        "GH_TOKEN",
+        "SUMEX_UPLOAD_SARIF",
+        "SUMEX_GITHUB_REPO",
+        "SUMEX_COMMIT_SHA",
+        "SUMEX_GIT_REF",
+      ],
+      command: ["./scripts/upload-sarif.sh", "--optional"],
+      inputs: [
+        "Cargo.toml",
+        "Cargo.lock",
+        "uirapia.toml",
+        ".uirapia-baseline.json",
+        "src/**/*.rs",
+        "scripts/upload-sarif.sh",
+      ],
+      resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
+    }),
 
     // Stage: release
     step("release-check", {
       stage: "release",
-      depends_on: ["verify-agents", "shellcheck", "clippy", "rustdoc", "test-coverage", "deny-check", "deny-check-fuzz", "sast-uirapia"],
+      depends_on: [
+        "verify-agents",
+        "shellcheck",
+        "clippy",
+        "rustdoc",
+        "test-coverage",
+        "deny-check",
+        "deny-check-fuzz",
+        "sast-uirapia",
+        "ossf-scorecard-pr",
+      ],
       cache_policy: "disabled",
       command: ["./scripts/release-check.sh"],
       inputs: [
@@ -146,8 +197,52 @@ export default definePipeline({
       env_allowlist: ["CARGO_TARGET_DIR"],
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
     }),
+    step("package-release", {
+      stage: "release",
+      isolation: "ephemeral_vm",
+      depends_on: ["release-check"],
+      cache_policy: "disabled",
+      outputs: ["dist/**"],
+      env_allowlist: [
+        "CARGO_TARGET_DIR",
+        "SUMEX_PUBLISH_RELEASE",
+        "SUMEX_RELEASE_TAG",
+        "SUMEX_ALLOW_UNSIGNED",
+        "GH_TOKEN",
+        "COSIGN_KEY",
+        "COSIGN_PASSWORD",
+      ],
+      command: ["./scripts/package-release.sh"],
+      inputs: [
+        "Cargo.toml",
+        "Cargo.lock",
+        "CHANGELOG.md",
+        "src/**/*.rs",
+        "LICENSE",
+        "NOTICE",
+        "README.md",
+        ".uirapia-baseline.json",
+        "scripts/package-release.sh",
+      ],
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
+    }),
 
     // Stage: scheduled
+    step("ossf-scorecard", {
+      stage: "scheduled",
+      cache_policy: "disabled",
+      command: ["./scripts/run-scorecard.sh", "--compare-api"],
+      inputs: [
+        "LICENSE",
+        "SECURITY.md",
+        "Cargo.lock",
+        ".github/dependabot.yml",
+        ".github/workflows/**",
+        ".sumex/pipeline.ts",
+        "scripts/run-scorecard.sh",
+      ],
+      resources: { vcpus: 2, memory_mb: 2048, timeout_ms: 180000 },
+    }),
     step("advisories-uirapia", {
       stage: "scheduled",
       cache_policy: "disabled",
