@@ -5,6 +5,31 @@ pub use quatiara::v0::{CotisTier, DiskCacheMode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Minimum allowed `memory_max_bytes` cgroup limit (4 MiB).
+pub const MIN_MEMORY_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum allowed `memory_max_bytes` cgroup limit (1 TiB).
+pub const MAX_MEMORY_MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+/// Maximum allowed `pids_max` cgroup limit.
+pub const MAX_PIDS_MAX: u32 = 65_536;
+/// Default CPU quota in microseconds per period.
+pub const DEFAULT_CPU_QUOTA_MICROS: u64 = 100_000;
+/// Default CPU period in microseconds.
+pub const DEFAULT_CPU_PERIOD_MICROS: u64 = 100_000;
+/// Minimum allowed CPU period in microseconds.
+pub const MIN_CPU_PERIOD_MICROS: u64 = 1_000;
+/// Maximum allowed CPU period in microseconds.
+pub const MAX_CPU_PERIOD_MICROS: u64 = 1_000_000;
+/// Minimum allowed CPU quota in microseconds.
+pub const MIN_CPU_QUOTA_MICROS: u64 = 1_000;
+/// Maximum allowed CPU quota in microseconds (256 vCPUs @ 1s period).
+pub const MAX_CPU_QUOTA_MICROS: u64 = 256 * 1_000_000;
+/// Default block IO weight (`1..=10_000`).
+pub const DEFAULT_IO_WEIGHT: u32 = 100;
+/// Minimum allowed block IO weight.
+pub const MIN_IO_WEIGHT: u32 = 1;
+/// Maximum allowed block IO weight.
+pub const MAX_IO_WEIGHT: u32 = 10_000;
+
 /// Unforgeable proof produced only after verifying cryptographic Tier-1 workload provenance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedTrustProof(());
@@ -42,10 +67,19 @@ pub struct RuntimeClassRequest {
     /// Optional MicroVM disk cache durability mode requested by the caller.
     #[serde(default, with = "opt_disk_cache_serde")]
     pub disk_cache_mode: Option<DiskCacheMode>,
-    /// Memory cap in bytes (must be > 0).
+    /// Memory cap in bytes (`MIN_MEMORY_MAX_BYTES..=MAX_MEMORY_MAX_BYTES`).
     pub memory_max_bytes: u64,
-    /// PID cap (must be > 0).
+    /// PID cap (`1..=MAX_PIDS_MAX`).
     pub pids_max: u32,
+    /// Optional CPU quota in microseconds (`MIN_CPU_QUOTA_MICROS..=MAX_CPU_QUOTA_MICROS`).
+    #[serde(default)]
+    pub cpu_quota_micros: Option<u64>,
+    /// Optional CPU period in microseconds (`MIN_CPU_PERIOD_MICROS..=MAX_CPU_PERIOD_MICROS`).
+    #[serde(default)]
+    pub cpu_period_micros: Option<u64>,
+    /// Optional block IO weight (`MIN_IO_WEIGHT..=MAX_IO_WEIGHT`).
+    #[serde(default)]
+    pub io_weight: Option<u32>,
 }
 
 mod opt_disk_cache_serde {
@@ -92,6 +126,12 @@ pub struct MappedCotisSpec {
     pub tier: CotisTier,
     /// Enforced block cache durability mode (`Writeback` or stricter for MicroVMs).
     pub disk_cache_mode: DiskCacheMode,
+    /// Resolved and validated CPU quota in microseconds.
+    pub cpu_quota_micros: u64,
+    /// Resolved and validated CPU period in microseconds.
+    pub cpu_period_micros: u64,
+    /// Resolved and validated block IO weight.
+    pub io_weight: u32,
 }
 
 /// Fail-closed validation errors raised when mapping external RuntimeClass requests.
@@ -109,11 +149,11 @@ pub enum MapperError {
     /// `io_uring` workloads are barred from Tier 1 OCI and Tier 3 WASI and must run inside Tier 2 KVM MicroVMs.
     #[error("io_uring workloads cannot execute in Tier 1 OCI or Tier 3 WASI; use Tier 2 MicroVM")]
     IoUringRequiresMicrovm,
-    /// Unspecified disk cache mode on a MicroVM tier is forbidden by ADR-0006.
-    #[error("invalid disk cache mode for MicroVM workload")]
+    /// Disk cache mode is incompatible with the target Cotis tier (ADR-0006).
+    #[error("invalid disk cache mode for target Cotis tier")]
     InvalidDiskCacheMode,
-    /// Memory or PID cgroup cap must be strictly positive.
-    #[error("resource limits must specify positive memory_max_bytes and pids_max")]
+    /// Resource limits are outside allowed cgroup bounds.
+    #[error("resource limits are outside allowed bounds")]
     InvalidResourceLimits,
 }
 
@@ -131,7 +171,17 @@ impl TierMapper {
         req: &RuntimeClassRequest,
         trust_proof: Option<&VerifiedTrustProof>,
     ) -> Result<MappedCotisSpec, MapperError> {
-        if req.memory_max_bytes == 0 || req.pids_max == 0 {
+        let cpu_period_micros = req.cpu_period_micros.unwrap_or(DEFAULT_CPU_PERIOD_MICROS);
+        let cpu_quota_micros = req.cpu_quota_micros.unwrap_or(DEFAULT_CPU_QUOTA_MICROS);
+        let io_weight = req.io_weight.unwrap_or(DEFAULT_IO_WEIGHT);
+
+        if !(MIN_MEMORY_MAX_BYTES..=MAX_MEMORY_MAX_BYTES).contains(&req.memory_max_bytes)
+            || req.pids_max == 0
+            || req.pids_max > MAX_PIDS_MAX
+            || !(MIN_CPU_PERIOD_MICROS..=MAX_CPU_PERIOD_MICROS).contains(&cpu_period_micros)
+            || !(MIN_CPU_QUOTA_MICROS..=MAX_CPU_QUOTA_MICROS).contains(&cpu_quota_micros)
+            || !(MIN_IO_WEIGHT..=MAX_IO_WEIGHT).contains(&io_weight)
+        {
             return Err(MapperError::InvalidResourceLimits);
         }
 
@@ -175,6 +225,9 @@ impl TierMapper {
                 Some(mode) => mode,
             },
             CotisTier::Oci | CotisTier::WasiCapability | CotisTier::Unspecified => {
+                if req.disk_cache_mode.is_some() {
+                    return Err(MapperError::InvalidDiskCacheMode);
+                }
                 DiskCacheMode::Unspecified
             }
         };
@@ -183,6 +236,9 @@ impl TierMapper {
             workload_class,
             tier,
             disk_cache_mode,
+            cpu_quota_micros,
+            cpu_period_micros,
+            io_weight,
         })
     }
 }
@@ -199,6 +255,9 @@ mod tests {
             disk_cache_mode: None,
             memory_max_bytes: 256 * 1024 * 1024,
             pids_max: 128,
+            cpu_quota_micros: None,
+            cpu_period_micros: None,
+            io_weight: None,
         }
     }
 
@@ -295,6 +354,74 @@ mod tests {
         assert_eq!(
             TierMapper::map(&zero_pids),
             Err(MapperError::InvalidResourceLimits)
+        );
+
+        // Out-of-bounds memory, PIDs, CPU, and IO weight fail closed.
+        let mut tiny_mem = base_req("ibitus-firecracker");
+        tiny_mem.memory_max_bytes = 1024;
+        assert_eq!(
+            TierMapper::map(&tiny_mem),
+            Err(MapperError::InvalidResourceLimits)
+        );
+        let mut huge_mem = base_req("ibitus-firecracker");
+        huge_mem.memory_max_bytes = u64::MAX;
+        assert_eq!(
+            TierMapper::map(&huge_mem),
+            Err(MapperError::InvalidResourceLimits)
+        );
+        let mut huge_pids = base_req("ibitus-firecracker");
+        huge_pids.pids_max = MAX_PIDS_MAX + 1;
+        assert_eq!(
+            TierMapper::map(&huge_pids),
+            Err(MapperError::InvalidResourceLimits)
+        );
+        let mut bad_cpu_period = base_req("ibitus-firecracker");
+        bad_cpu_period.cpu_period_micros = Some(0);
+        assert_eq!(
+            TierMapper::map(&bad_cpu_period),
+            Err(MapperError::InvalidResourceLimits)
+        );
+        let mut bad_cpu_quota = base_req("ibitus-firecracker");
+        bad_cpu_quota.cpu_quota_micros = Some(MAX_CPU_QUOTA_MICROS + 1);
+        assert_eq!(
+            TierMapper::map(&bad_cpu_quota),
+            Err(MapperError::InvalidResourceLimits)
+        );
+        let mut bad_io = base_req("ibitus-firecracker");
+        bad_io.io_weight = Some(0);
+        assert_eq!(
+            TierMapper::map(&bad_io),
+            Err(MapperError::InvalidResourceLimits)
+        );
+        let mut huge_io = base_req("ibitus-firecracker");
+        huge_io.io_weight = Some(MAX_IO_WEIGHT + 1);
+        assert_eq!(
+            TierMapper::map(&huge_io),
+            Err(MapperError::InvalidResourceLimits)
+        );
+
+        // Valid custom CPU/IO limits propagate into MappedCotisSpec.
+        let mut custom = base_req("ibitus-ch");
+        custom.cpu_quota_micros = Some(250_000);
+        custom.cpu_period_micros = Some(100_000);
+        custom.io_weight = Some(500);
+        let mapped = TierMapper::map(&custom).unwrap();
+        assert_eq!(mapped.cpu_quota_micros, 250_000);
+        assert_eq!(mapped.cpu_period_micros, 100_000);
+        assert_eq!(mapped.io_weight, 500);
+
+        // Incompatible disk_cache_mode on OCI or WASI fails closed instead of being dropped.
+        let mut oci_cache = base_req("ibitus-oci");
+        oci_cache.disk_cache_mode = Some(DiskCacheMode::Writeback);
+        assert_eq!(
+            TierMapper::map_verified(&oci_cache, Some(&proof)),
+            Err(MapperError::InvalidDiskCacheMode)
+        );
+        let mut wasi_cache = base_req("ibitus-wasi");
+        wasi_cache.disk_cache_mode = Some(DiskCacheMode::DirectSync);
+        assert_eq!(
+            TierMapper::map(&wasi_cache),
+            Err(MapperError::InvalidDiskCacheMode)
         );
     }
 
