@@ -1,22 +1,49 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CRI / Nomad external sandbox translation into `quatiara::v0::AllocateCotisRequest`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use quatiara::spiffe::{SpiffeError, SpiffeId};
-use quatiara::v0::{AllocateCotisRequest, CotisSpec, PrivateMount, ResourceLimits};
+use quatiara::v0::{
+    AllocateCotisRequest, CotisSpec, CotisTier, DiskCacheMode, PrivateMount, ResourceLimits,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::tier_mapper::{MapperError, RuntimeClassRequest, TierMapper, VerifiedTrustProof};
 
-const TRUST_ATTESTATION_DOMAIN: &[u8] = b"ibitus.boasaba.tier1-trust.v1\0";
+/// Version tag embedded in signed Tier-1 provenance attestation envelopes.
+pub const TRUST_ATTESTATION_ENVELOPE_VERSION: u8 = 2;
+const TRUST_ATTESTATION_DOMAIN_V2: &[u8] = b"ibitus.boasaba.tier1-trust.v2\0";
+/// Default signing key identifier (`kid`) used by single-key constructors.
+pub const DEFAULT_ATTESTATION_KEY_ID: &str = "default";
+/// Default cluster/node attestation scope used by [`TrustAttestationSigner`].
+pub const DEFAULT_ATTESTATION_SCOPE: &str = "ibitus.default";
+/// Default lifetime (5 minutes) for newly signed Tier-1 attestation envelopes.
+pub const DEFAULT_ATTESTATION_TTL_MS: u64 = 5 * 60 * 1000;
+/// Default maximum accepted attestation envelope TTL (15 minutes).
+pub const DEFAULT_MAX_ATTESTATION_TTL_MS: u64 = 15 * 60 * 1000;
+/// Default maximum accepted forward clock skew (30 seconds).
+pub const DEFAULT_MAX_CLOCK_SKEW_MS: u64 = 30 * 1000;
+
+const MAX_ATTESTATION_ENVELOPE_BYTES: usize = 8 * 1024;
+const MAX_ATTESTATION_KID_BYTES: usize = 128;
+const MAX_ATTESTATION_SCOPE_BYTES: usize = 256;
+const MIN_ATTESTATION_NONCE_BYTES: usize = 16;
+const MAX_ATTESTATION_NONCE_BYTES: usize = 128;
+const MAX_COMMAND_ARGS: usize = 256;
+const MAX_ARG_BYTES: usize = 8192;
+const MAX_ENV_ENTRIES: usize = 128;
+const MAX_ENV_KEY_BYTES: usize = 256;
+const MAX_ENV_VALUE_BYTES: usize = 8192;
+const MAX_MOUNTS: usize = 64;
 
 /// System Cotis names and privileged node aliases reserved by IbitusOS.
 pub const SYSTEM_COTIS_NAMES: &[&str] = &[
@@ -25,9 +52,76 @@ pub const SYSTEM_COTIS_NAMES: &[&str] = &[
 
 /// Executable basenames unconditionally prohibited inside Cotis commands regardless of path prefix.
 pub const FORBIDDEN_BASENAMES: &[&str] = &[
-    "sh", "bash", "ash", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox", "toybox", "env",
-    "ssh", "sshd", "sudo", "su", "doas", "pkexec", "chroot", "unshare", "nsenter", "setpriv",
-    "mount", "umount", "kmod", "insmod", "modprobe", "kexec",
+    "sh", "bash", "rbash", "ash", "dash", "zsh", "ksh", "mksh", "pdksh", "csh", "tcsh", "fish",
+    "nu", "nushell", "pwsh", "oil", "osh", "yash", "elvish", "busybox", "toybox", "env", "ssh",
+    "sshd", "sudo", "su", "doas", "pkexec", "chroot", "unshare", "nsenter", "setpriv", "mount",
+    "umount", "kmod", "insmod", "modprobe", "kexec", "ld.so", "ld-linux", "ld-musl", "timeout",
+    "nice", "nohup", "xargs", "stdbuf", "strace", "ltrace", "gdb", "lldb", "script", "find", "awk",
+    "gawk", "mawk", "nawk", "sed", "expect", "socat", "nc", "ncat", "netcat", "python", "python2",
+    "python3", "perl", "ruby", "irb", "node", "nodejs", "deno", "bun", "php", "lua", "luajit",
+    "tclsh", "wish",
+];
+
+const FORBIDDEN_LOADER_PREFIXES: &[&str] = &["ld-linux", "ld-musl", "ld.so", "ld64.so"];
+
+const FORBIDDEN_VERSIONED_STEMS: &[&str] = &[
+    "sh", "bash", "rbash", "ash", "dash", "zsh", "ksh", "mksh", "csh", "tcsh", "fish", "busybox",
+    "toybox", "python", "perl", "ruby", "node", "php", "lua", "tclsh", "awk", "gawk", "sed", "gdb",
+];
+
+const FORBIDDEN_ENV_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "PERL5",
+    "RUBY",
+    "NODE_",
+    "JAVA_",
+    "_JAVA_",
+    "GCONV_",
+    "GLIBC_",
+    "BASH_FUNC_",
+];
+
+const FORBIDDEN_ENV_KEYS: &[&str] = &[
+    "GCONV_PATH",
+    "GLIBC_TUNABLES",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "PERLOPT",
+    "RUBYOPT",
+    "RUBYLIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "BASH_ENV",
+    "ENV",
+    "IFS",
+    "CDPATH",
+    "GLOBIGNORE",
+    "PROMPT_COMMAND",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "HOSTALIASES",
+    "LOCPATH",
+    "NLSPATH",
+    "TMPDIR",
+    "MALLOC_CHECK_",
+    "GETCONF_DIR",
+    "RESOLV_HOST_CONF",
+    "RES_OPTIONS",
+    "LOCALDOMAIN",
+    "TZDIR",
+    "ZDOTDIR",
+    "FPATH",
 ];
 
 /// Host source directory prefixes permitted for external workload private mounts.
@@ -36,6 +130,10 @@ pub const ALLOWED_MOUNT_SOURCE_PREFIXES: &[&str] = &[
     "/var/lib/ibitus/images/",
     "/var/lib/ibitus/shared/",
 ];
+
+/// Host source directory prefixes that must always be mounted read-only.
+pub const READ_ONLY_MOUNT_SOURCE_PREFIXES: &[&str] =
+    &["/var/lib/ibitus/images/", "/var/lib/ibitus/shared/"];
 
 /// Sensitive host source path prefixes unconditionally prohibited for workload mounts.
 pub const PROHIBITED_MOUNT_SOURCE_PREFIXES: &[&str] = &[
@@ -56,7 +154,7 @@ pub const PROHIBITED_MOUNT_SOURCE_PREFIXES: &[&str] = &[
 
 /// Sensitive container destination path prefixes managed internally by the Cotis runtime.
 pub const PROHIBITED_MOUNT_DEST_PREFIXES: &[&str] =
-    &["/proc", "/sys", "/dev", "/.old_root", "/run/ibitus"];
+    &["/proc", "/sys", "/dev", "/.old_root", "/run"];
 
 /// Mount request supplied by an external orchestrator (always translated without 9P).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,9 +186,28 @@ pub struct ExternalSandboxRequest {
     pub workload_spiffe_uri: Option<String>,
     /// Private namespace mounts injected into the Cotis.
     pub mounts: Vec<ExternalMount>,
-    /// Base64-encoded Ed25519 signature attesting Tier-1 `trusted_workload` provenance.
+    /// Base64-encoded JSON [`TrustAttestationEnvelope`] attesting Tier-1 `trusted_workload` provenance.
     #[serde(default)]
     pub trust_attestation_b64: Option<String>,
+}
+
+/// Versioned, clock-bounded Ed25519 provenance attestation envelope for `trusted_workload` requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustAttestationEnvelope {
+    /// Envelope schema version (must equal [`TRUST_ATTESTATION_ENVELOPE_VERSION`]).
+    pub version: u8,
+    /// Signing key identifier used for multi-key rotation.
+    pub kid: String,
+    /// Node or cluster scope binding this attestation.
+    pub scope: String,
+    /// Issuance timestamp in Unix milliseconds.
+    pub issued_unix_ms: u64,
+    /// Expiration timestamp in Unix milliseconds (strictly greater than `issued_unix_ms`).
+    pub expires_unix_ms: u64,
+    /// Unique nonce preventing replay of captured envelopes.
+    pub nonce: String,
+    /// Base64-encoded 64-byte Ed25519 signature over [`canonical_trust_payload`].
+    pub signature_b64: String,
 }
 
 /// Errors produced when translating external orchestrator requests into `quatiara` RPCs.
@@ -128,64 +245,339 @@ pub enum BridgeError {
     Spiffe(#[from] SpiffeError),
 }
 
+fn is_valid_ascii_token(value: &str, min_len: usize, max_len: usize) -> bool {
+    (min_len..=max_len).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn current_unix_ms() -> Result<u64, BridgeError> {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| {
+        BridgeError::InvalidTrustAttestation("system clock precedes UNIX_EPOCH".to_owned())
+    })?;
+    u64::try_from(elapsed.as_millis()).map_err(|_| {
+        BridgeError::InvalidTrustAttestation("system clock overflowed u64 ms".to_owned())
+    })
+}
+
+fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), BridgeError> {
+    let len = u32::try_from(bytes.len()).map_err(|_| {
+        BridgeError::InvalidTrustAttestation(
+            "attestation payload field exceeds u32 length".to_owned(),
+        )
+    })?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Returns `true` if `image_ref` is pinned to a lowercase 64-hex `sha256` digest without traversal
+/// or whitespace/control characters.
+#[must_use]
+pub fn is_digest_pinned_image_ref(image_ref: &str) -> bool {
+    if image_ref
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+        || image_ref.contains("..")
+    {
+        return false;
+    }
+    let Some((prefix, digest)) = image_ref.split_once("@sha256:") else {
+        return false;
+    };
+    !prefix.trim().is_empty()
+        && !prefix.contains('@')
+        && digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn disk_cache_mode_tag(mode: Option<DiskCacheMode>) -> u8 {
+    match mode {
+        None => 0,
+        Some(DiskCacheMode::Unspecified) => 1,
+        Some(DiskCacheMode::Writeback) => 2,
+        Some(DiskCacheMode::Writethrough) => 3,
+        Some(DiskCacheMode::DirectSync) => 4,
+    }
+}
+
 /// Canonical domain-separated payload signed by [`TrustAttestationSigner`] and verified by
 /// [`TrustedWorkloadVerifier`].
-#[must_use]
+///
+/// Covers envelope metadata (`version`, `kid`, `scope`, `issued_unix_ms`, `expires_unix_ms`,
+/// `nonce`) plus all security-relevant sandbox fields (`sandbox_id`, `image_ref`, `runtime_class`,
+/// `workload_spiffe_uri`, `command`, sorted `env`, `mounts`, and `runtime` limits/flags).
 pub fn canonical_trust_payload(
-    sandbox_id: &str,
-    image_ref: &str,
-    runtime_class: &str,
-    workload_spiffe_uri: Option<&str>,
-) -> Vec<u8> {
-    fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
-        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(bytes);
-    }
-
-    let mut payload = Vec::with_capacity(128);
-    payload.extend_from_slice(TRUST_ATTESTATION_DOMAIN);
-    push_len_prefixed(&mut payload, sandbox_id.as_bytes());
-    push_len_prefixed(&mut payload, image_ref.as_bytes());
-    push_len_prefixed(&mut payload, runtime_class.as_bytes());
-    match workload_spiffe_uri {
+    req: &ExternalSandboxRequest,
+    kid: &str,
+    scope: &str,
+    issued_unix_ms: u64,
+    expires_unix_ms: u64,
+    nonce: &str,
+) -> Result<Vec<u8>, BridgeError> {
+    let mut payload = Vec::with_capacity(256);
+    payload.extend_from_slice(TRUST_ATTESTATION_DOMAIN_V2);
+    payload.push(TRUST_ATTESTATION_ENVELOPE_VERSION);
+    push_len_prefixed(&mut payload, kid.as_bytes())?;
+    push_len_prefixed(&mut payload, scope.as_bytes())?;
+    payload.extend_from_slice(&issued_unix_ms.to_le_bytes());
+    payload.extend_from_slice(&expires_unix_ms.to_le_bytes());
+    push_len_prefixed(&mut payload, nonce.as_bytes())?;
+    push_len_prefixed(&mut payload, req.sandbox_id.as_bytes())?;
+    push_len_prefixed(&mut payload, req.image_ref.as_bytes())?;
+    push_len_prefixed(&mut payload, req.runtime.runtime_class.as_bytes())?;
+    match req.workload_spiffe_uri.as_deref() {
         Some(uri) => {
             payload.push(1);
-            push_len_prefixed(&mut payload, uri.as_bytes());
+            push_len_prefixed(&mut payload, uri.as_bytes())?;
         }
         None => payload.push(0),
     }
-    payload
+
+    let cmd_len = u32::try_from(req.command.len()).map_err(|_| {
+        BridgeError::InvalidTrustAttestation("command argument count exceeds u32".to_owned())
+    })?;
+    payload.extend_from_slice(&cmd_len.to_le_bytes());
+    for arg in &req.command {
+        push_len_prefixed(&mut payload, arg.as_bytes())?;
+    }
+
+    let mut env_entries: Vec<(&str, &str)> = req
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    env_entries.sort_unstable();
+    let env_len = u32::try_from(env_entries.len()).map_err(|_| {
+        BridgeError::InvalidTrustAttestation("env entry count exceeds u32".to_owned())
+    })?;
+    payload.extend_from_slice(&env_len.to_le_bytes());
+    for (k, v) in env_entries {
+        push_len_prefixed(&mut payload, k.as_bytes())?;
+        push_len_prefixed(&mut payload, v.as_bytes())?;
+    }
+
+    let mounts_len = u32::try_from(req.mounts.len())
+        .map_err(|_| BridgeError::InvalidTrustAttestation("mount count exceeds u32".to_owned()))?;
+    payload.extend_from_slice(&mounts_len.to_le_bytes());
+    for mount in &req.mounts {
+        push_len_prefixed(&mut payload, mount.source.as_bytes())?;
+        push_len_prefixed(&mut payload, mount.destination.as_bytes())?;
+        payload.push(u8::from(mount.read_only));
+        payload.push(u8::from(mount.virtio_fs_dax));
+    }
+
+    payload.extend_from_slice(&req.runtime.memory_max_bytes.to_le_bytes());
+    payload.extend_from_slice(&req.runtime.pids_max.to_le_bytes());
+    payload.push(u8::from(req.runtime.requires_io_uring));
+    payload.push(disk_cache_mode_tag(req.runtime.disk_cache_mode));
+    Ok(payload)
 }
 
-/// Verifies Ed25519 Tier-1 `trusted_workload` provenance signatures against an orchestrator
-/// signing public key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Verifies versioned Ed25519 `trusted_workload` provenance envelopes against one or more pinned
+/// orchestrator signing public keys (`kid` rotation supported).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedWorkloadVerifier {
-    public_key: [u8; 32],
+    keys: BTreeMap<String, [u8; 32]>,
+    expected_scope: Option<String>,
+    max_ttl_ms: u64,
+    max_clock_skew_ms: u64,
 }
 
 impl TrustedWorkloadVerifier {
-    /// Constructs a verifier pinned to a raw 32-byte Ed25519 public key.
+    /// Constructs a verifier pinned to a single raw 32-byte Ed25519 public key under
+    /// [`DEFAULT_ATTESTATION_KEY_ID`].
     #[must_use]
-    pub const fn from_ed25519_public_key(public_key: [u8; 32]) -> Self {
-        Self { public_key }
+    pub fn from_ed25519_public_key(public_key: [u8; 32]) -> Self {
+        let mut keys = BTreeMap::new();
+        keys.insert(DEFAULT_ATTESTATION_KEY_ID.to_owned(), public_key);
+        Self {
+            keys,
+            expected_scope: None,
+            max_ttl_ms: DEFAULT_MAX_ATTESTATION_TTL_MS,
+            max_clock_skew_ms: DEFAULT_MAX_CLOCK_SKEW_MS,
+        }
     }
 
-    /// Verifies `req.trust_attestation_b64` over the canonical workload identity & image tuple.
+    /// Constructs a verifier supporting multi-key rotation from a non-empty `kid -> pubkey` map.
+    pub fn from_key_set(keys: BTreeMap<String, [u8; 32]>) -> Result<Self, BridgeError> {
+        if keys.is_empty() {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "attestation verifier key set must be non-empty".to_owned(),
+            ));
+        }
+        for kid in keys.keys() {
+            if !is_valid_ascii_token(kid, 1, MAX_ATTESTATION_KID_BYTES) {
+                return Err(BridgeError::InvalidTrustAttestation(format!(
+                    "invalid attestation key id '{kid}'"
+                )));
+            }
+        }
+        Ok(Self {
+            keys,
+            expected_scope: None,
+            max_ttl_ms: DEFAULT_MAX_ATTESTATION_TTL_MS,
+            max_clock_skew_ms: DEFAULT_MAX_CLOCK_SKEW_MS,
+        })
+    }
+
+    /// Adds or replaces an Ed25519 public key under `kid` for key rotation.
+    pub fn with_key(
+        mut self,
+        kid: impl Into<String>,
+        public_key: [u8; 32],
+    ) -> Result<Self, BridgeError> {
+        let kid = kid.into();
+        if !is_valid_ascii_token(&kid, 1, MAX_ATTESTATION_KID_BYTES) {
+            return Err(BridgeError::InvalidTrustAttestation(format!(
+                "invalid attestation key id '{kid}'"
+            )));
+        }
+        self.keys.insert(kid, public_key);
+        Ok(self)
+    }
+
+    /// Pins the required cluster/node `scope` claim inside verified envelopes.
+    pub fn with_expected_scope(mut self, scope: impl Into<String>) -> Result<Self, BridgeError> {
+        let scope = scope.into();
+        if !is_valid_ascii_token(&scope, 1, MAX_ATTESTATION_SCOPE_BYTES) {
+            return Err(BridgeError::InvalidTrustAttestation(format!(
+                "invalid expected attestation scope '{scope}'"
+            )));
+        }
+        self.expected_scope = Some(scope);
+        Ok(self)
+    }
+
+    /// Sets the maximum permitted envelope TTL (`expires_unix_ms - issued_unix_ms`) in milliseconds.
+    pub fn with_max_ttl_ms(mut self, max_ttl_ms: u64) -> Result<Self, BridgeError> {
+        if max_ttl_ms == 0 {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "max_ttl_ms must be positive".to_owned(),
+            ));
+        }
+        self.max_ttl_ms = max_ttl_ms;
+        Ok(self)
+    }
+
+    /// Sets the maximum permitted forward clock skew for `issued_unix_ms` in milliseconds.
+    #[must_use]
+    pub const fn with_max_clock_skew_ms(mut self, max_clock_skew_ms: u64) -> Self {
+        self.max_clock_skew_ms = max_clock_skew_ms;
+        self
+    }
+
+    /// Verifies `req.trust_attestation_b64` against the current system wall clock.
     pub fn verify(&self, req: &ExternalSandboxRequest) -> Result<VerifiedTrustProof, BridgeError> {
-        let sig_b64 = req
+        self.verify_at(req, current_unix_ms()?)
+    }
+
+    /// Verifies `req.trust_attestation_b64` against an explicit `now_unix_ms` timestamp.
+    pub fn verify_at(
+        &self,
+        req: &ExternalSandboxRequest,
+        now_unix_ms: u64,
+    ) -> Result<VerifiedTrustProof, BridgeError> {
+        if !is_digest_pinned_image_ref(&req.image_ref) {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "trusted_workload image_ref must be pinned with @sha256:<64-hex>".to_owned(),
+            ));
+        }
+        let env_b64 = req
             .trust_attestation_b64
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 BridgeError::InvalidTrustAttestation(
-                    "missing Tier-1 provenance signature".to_owned(),
+                    "missing provenance attestation envelope".to_owned(),
                 )
             })?;
+        let max_b64_bytes = MAX_ATTESTATION_ENVELOPE_BYTES.div_ceil(3) * 4;
+        if env_b64.len() > max_b64_bytes {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "attestation envelope exceeds maximum allowed size".to_owned(),
+            ));
+        }
+        let env_json = STANDARD.decode(env_b64).map_err(|e| {
+            BridgeError::InvalidTrustAttestation(format!("invalid envelope base64 encoding: {e}"))
+        })?;
+        if env_json.len() > MAX_ATTESTATION_ENVELOPE_BYTES {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "decoded attestation envelope exceeds maximum allowed size".to_owned(),
+            ));
+        }
+        let envelope: TrustAttestationEnvelope =
+            serde_json::from_slice(&env_json).map_err(|e| {
+                BridgeError::InvalidTrustAttestation(format!("invalid envelope JSON: {e}"))
+            })?;
+        if envelope.version != TRUST_ATTESTATION_ENVELOPE_VERSION {
+            return Err(BridgeError::InvalidTrustAttestation(format!(
+                "unsupported attestation envelope version {}",
+                envelope.version
+            )));
+        }
+        if !is_valid_ascii_token(&envelope.kid, 1, MAX_ATTESTATION_KID_BYTES) {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "invalid attestation key id".to_owned(),
+            ));
+        }
+        let public_key = self.keys.get(&envelope.kid).ok_or_else(|| {
+            BridgeError::InvalidTrustAttestation(format!(
+                "unknown attestation key id '{}'",
+                envelope.kid
+            ))
+        })?;
+        if !is_valid_ascii_token(&envelope.scope, 1, MAX_ATTESTATION_SCOPE_BYTES) {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "invalid attestation scope".to_owned(),
+            ));
+        }
+        if let Some(expected) = &self.expected_scope
+            && envelope.scope != *expected
+        {
+            return Err(BridgeError::InvalidTrustAttestation(format!(
+                "attestation scope mismatch: expected '{expected}', got '{}'",
+                envelope.scope
+            )));
+        }
+        if !is_valid_ascii_token(
+            &envelope.nonce,
+            MIN_ATTESTATION_NONCE_BYTES,
+            MAX_ATTESTATION_NONCE_BYTES,
+        ) {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "invalid attestation nonce".to_owned(),
+            ));
+        }
+        if envelope.expires_unix_ms <= envelope.issued_unix_ms {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "attestation expires_unix_ms must exceed issued_unix_ms".to_owned(),
+            ));
+        }
+        if envelope.expires_unix_ms - envelope.issued_unix_ms > self.max_ttl_ms {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "attestation TTL exceeds verifier maximum".to_owned(),
+            ));
+        }
+        if envelope.issued_unix_ms > now_unix_ms.saturating_add(self.max_clock_skew_ms) {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "attestation issued_unix_ms is in the future beyond clock skew".to_owned(),
+            ));
+        }
+        if now_unix_ms >= envelope.expires_unix_ms {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "attestation envelope has expired".to_owned(),
+            ));
+        }
+        let sig_b64 = envelope.signature_b64.trim();
+        if sig_b64.len() > 128 {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "signature base64 exceeds maximum length".to_owned(),
+            ));
+        }
         let sig_bytes = STANDARD.decode(sig_b64).map_err(|e| {
-            BridgeError::InvalidTrustAttestation(format!("invalid base64 encoding: {e}"))
+            BridgeError::InvalidTrustAttestation(format!("invalid signature base64 encoding: {e}"))
         })?;
         if sig_bytes.len() != 64 {
             return Err(BridgeError::InvalidTrustAttestation(format!(
@@ -194,12 +586,14 @@ impl TrustedWorkloadVerifier {
             )));
         }
         let payload = canonical_trust_payload(
-            &req.sandbox_id,
-            &req.image_ref,
-            &req.runtime.runtime_class,
-            req.workload_spiffe_uri.as_deref(),
-        );
-        UnparsedPublicKey::new(&ED25519, &self.public_key)
+            req,
+            &envelope.kid,
+            &envelope.scope,
+            envelope.issued_unix_ms,
+            envelope.expires_unix_ms,
+            &envelope.nonce,
+        )?;
+        UnparsedPublicKey::new(&ED25519, public_key)
             .verify(&payload, &sig_bytes)
             .map_err(|_| {
                 BridgeError::InvalidTrustAttestation("Ed25519 signature verification failed".into())
@@ -208,15 +602,19 @@ impl TrustedWorkloadVerifier {
     }
 }
 
-/// Ephemeral or PKCS#8-backed Ed25519 signer producing Tier-1 provenance attestations verified by
+/// Ephemeral or PKCS#8-backed Ed25519 signer producing versioned provenance envelopes verified by
 /// [`TrustedWorkloadVerifier`].
 pub struct TrustAttestationSigner {
     key_pair: Ed25519KeyPair,
+    kid: String,
+    scope: String,
 }
 
 impl fmt::Debug for TrustAttestationSigner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrustAttestationSigner")
+            .field("kid", &self.kid)
+            .field("scope", &self.scope)
             .finish_non_exhaustive()
     }
 }
@@ -236,7 +634,35 @@ impl TrustAttestationSigner {
         let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8_der).map_err(|e| {
             BridgeError::InvalidTrustAttestation(format!("invalid Ed25519 PKCS#8 key: {e}"))
         })?;
-        Ok(Self { key_pair })
+        Ok(Self {
+            key_pair,
+            kid: DEFAULT_ATTESTATION_KEY_ID.to_owned(),
+            scope: DEFAULT_ATTESTATION_SCOPE.to_owned(),
+        })
+    }
+
+    /// Configures the signing key identifier (`kid`) embedded in emitted envelopes.
+    pub fn with_kid(mut self, kid: impl Into<String>) -> Result<Self, BridgeError> {
+        let kid = kid.into();
+        if !is_valid_ascii_token(&kid, 1, MAX_ATTESTATION_KID_BYTES) {
+            return Err(BridgeError::InvalidTrustAttestation(format!(
+                "invalid attestation key id '{kid}'"
+            )));
+        }
+        self.kid = kid;
+        Ok(self)
+    }
+
+    /// Configures the cluster/node `scope` embedded in emitted envelopes.
+    pub fn with_scope(mut self, scope: impl Into<String>) -> Result<Self, BridgeError> {
+        let scope = scope.into();
+        if !is_valid_ascii_token(&scope, 1, MAX_ATTESTATION_SCOPE_BYTES) {
+            return Err(BridgeError::InvalidTrustAttestation(format!(
+                "invalid attestation scope '{scope}'"
+            )));
+        }
+        self.scope = scope;
+        Ok(self)
     }
 
     /// Returns the raw 32-byte Ed25519 public key.
@@ -246,24 +672,96 @@ impl TrustAttestationSigner {
         })
     }
 
-    /// Returns the corresponding [`TrustedWorkloadVerifier`] pinned to this signer's public key.
+    /// Returns a [`TrustedWorkloadVerifier`] pinned to this signer's `kid`, public key, and `scope`.
     pub fn verifier(&self) -> Result<TrustedWorkloadVerifier, BridgeError> {
-        Ok(TrustedWorkloadVerifier::from_ed25519_public_key(
-            self.public_key_bytes()?,
-        ))
+        let mut keys = BTreeMap::new();
+        keys.insert(self.kid.clone(), self.public_key_bytes()?);
+        TrustedWorkloadVerifier::from_key_set(keys)?.with_expected_scope(self.scope.clone())
     }
 
-    /// Signs the canonical trust tuple of `req` and returns Base64-encoded Ed25519 signature bytes.
-    #[must_use]
-    pub fn sign(&self, req: &ExternalSandboxRequest) -> String {
+    /// Signs a [`TrustAttestationEnvelope`] at an explicit timestamp, TTL, and nonce.
+    pub fn sign_envelope_at(
+        &self,
+        req: &ExternalSandboxRequest,
+        issued_unix_ms: u64,
+        ttl_ms: u64,
+        nonce: &str,
+    ) -> Result<TrustAttestationEnvelope, BridgeError> {
+        if !is_digest_pinned_image_ref(&req.image_ref) {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "trusted_workload image_ref must be pinned with @sha256:<64-hex>".to_owned(),
+            ));
+        }
+        if ttl_ms == 0 {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "attestation ttl_ms must be positive".to_owned(),
+            ));
+        }
+        if !is_valid_ascii_token(
+            nonce,
+            MIN_ATTESTATION_NONCE_BYTES,
+            MAX_ATTESTATION_NONCE_BYTES,
+        ) {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "invalid attestation nonce".to_owned(),
+            ));
+        }
+        let expires_unix_ms = issued_unix_ms.checked_add(ttl_ms).ok_or_else(|| {
+            BridgeError::InvalidTrustAttestation("attestation expiry overflowed u64 ms".to_owned())
+        })?;
         let payload = canonical_trust_payload(
-            &req.sandbox_id,
-            &req.image_ref,
-            &req.runtime.runtime_class,
-            req.workload_spiffe_uri.as_deref(),
-        );
-        STANDARD.encode(self.key_pair.sign(&payload).as_ref())
+            req,
+            &self.kid,
+            &self.scope,
+            issued_unix_ms,
+            expires_unix_ms,
+            nonce,
+        )?;
+        Ok(TrustAttestationEnvelope {
+            version: TRUST_ATTESTATION_ENVELOPE_VERSION,
+            kid: self.kid.clone(),
+            scope: self.scope.clone(),
+            issued_unix_ms,
+            expires_unix_ms,
+            nonce: nonce.to_owned(),
+            signature_b64: STANDARD.encode(self.key_pair.sign(&payload).as_ref()),
+        })
     }
+
+    /// Signs `req` at an explicit timestamp, TTL, and nonce and returns a Base64-encoded JSON envelope.
+    pub fn sign_at(
+        &self,
+        req: &ExternalSandboxRequest,
+        issued_unix_ms: u64,
+        ttl_ms: u64,
+        nonce: &str,
+    ) -> Result<String, BridgeError> {
+        let envelope = self.sign_envelope_at(req, issued_unix_ms, ttl_ms, nonce)?;
+        let raw = serde_json::to_vec(&envelope).map_err(|e| {
+            BridgeError::InvalidTrustAttestation(format!("failed to serialize envelope: {e}"))
+        })?;
+        Ok(STANDARD.encode(raw))
+    }
+
+    /// Signs `req` using the current wall clock, [`DEFAULT_ATTESTATION_TTL_MS`], and a CSPRNG nonce.
+    pub fn sign(&self, req: &ExternalSandboxRequest) -> Result<String, BridgeError> {
+        let nonce = generate_nonce_hex()?;
+        self.sign_at(req, current_unix_ms()?, DEFAULT_ATTESTATION_TTL_MS, &nonce)
+    }
+}
+
+fn generate_nonce_hex() -> Result<String, BridgeError> {
+    let rng = SystemRandom::new();
+    let random_bytes: aws_lc_rs::rand::Random<[u8; 16]> =
+        aws_lc_rs::rand::generate(&rng).map_err(|_| {
+            BridgeError::InvalidTrustAttestation("failed to generate attestation nonce".to_owned())
+        })?;
+    let mut nonce = String::with_capacity(32);
+    for b in random_bytes.expose() {
+        use fmt::Write as _;
+        let _ = write!(&mut nonce, "{b:02x}");
+    }
+    Ok(nonce)
 }
 
 /// Node-decoupled adapter interface implemented by CRI or Nomad drivers over `quatiara` gRPC clients.
@@ -276,14 +774,14 @@ pub trait OrchestratorBridge {
 }
 
 /// Default fail-closed CRI/Nomad -> `quatiara.v0` translator enforcing ID, command, mount, SPIFFE,
-/// and cryptographic Tier-1 provenance checks.
-#[derive(Debug, Default, Clone, Copy)]
+/// and cryptographic provenance checks.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DefaultCriTranslator {
     trust_verifier: Option<TrustedWorkloadVerifier>,
 }
 
 impl DefaultCriTranslator {
-    /// Creates a translator without a Tier-1 provenance verifier (Tier 1 OCI requests fail closed).
+    /// Creates a translator without a provenance verifier (`trusted_workload` requests fail closed).
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -291,9 +789,9 @@ impl DefaultCriTranslator {
         }
     }
 
-    /// Creates a translator verifying Tier-1 `trusted_workload` requests against `verifier`.
+    /// Creates a translator verifying `trusted_workload` requests against `verifier`.
     #[must_use]
-    pub const fn with_trust_verifier(verifier: TrustedWorkloadVerifier) -> Self {
+    pub fn with_trust_verifier(verifier: TrustedWorkloadVerifier) -> Self {
         Self {
             trust_verifier: Some(verifier),
         }
@@ -336,7 +834,28 @@ fn validate_image_ref(image_ref: &str) -> Result<(), BridgeError> {
     Ok(())
 }
 
+fn is_forbidden_basename(lower: &str) -> bool {
+    if FORBIDDEN_BASENAMES.contains(&lower) {
+        return true;
+    }
+    if FORBIDDEN_LOADER_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    FORBIDDEN_VERSIONED_STEMS.iter().any(|stem| {
+        lower
+            .strip_prefix(stem)
+            .and_then(|rest| rest.bytes().next())
+            .is_some_and(|b| matches!(b, b'.' | b'-' | b'_') || b.is_ascii_digit())
+    })
+}
+
 fn validate_command(command: &[String]) -> Result<(), BridgeError> {
+    if command.len() > MAX_COMMAND_ARGS {
+        return Err(BridgeError::InvalidCommand("<too many args>".to_owned()));
+    }
     let Some(bin) = command.first() else {
         return Err(BridgeError::InvalidCommand("<empty>".to_owned()));
     };
@@ -347,24 +866,43 @@ fn validate_command(command: &[String]) -> Result<(), BridgeError> {
         return Err(BridgeError::InvalidCommand(bin.clone()));
     };
     let lower = basename.to_ascii_lowercase();
-    if FORBIDDEN_BASENAMES.contains(&lower.as_str()) {
+    if is_forbidden_basename(&lower) {
         return Err(BridgeError::InvalidCommand(bin.clone()));
     }
     for arg in command {
-        if arg.bytes().any(|b| b == 0) {
+        if arg.len() > MAX_ARG_BYTES || arg.bytes().any(|b| b == 0) {
             return Err(BridgeError::InvalidCommand(bin.clone()));
         }
     }
     Ok(())
 }
 
+fn is_valid_posix_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 fn validate_env(env: &HashMap<String, String>) -> Result<(), BridgeError> {
+    if env.len() > MAX_ENV_ENTRIES {
+        return Err(BridgeError::InvalidEnv("<too many env entries>".to_owned()));
+    }
     for (k, v) in env {
-        if k.is_empty()
-            || k.contains('=')
-            || k.chars().any(|c| c.is_whitespace() || c.is_control())
-            || k.to_ascii_uppercase().starts_with("LD_")
-            || v.bytes().any(|b| b == 0)
+        if k.len() > MAX_ENV_KEY_BYTES
+            || v.len() > MAX_ENV_VALUE_BYTES
+            || !is_valid_posix_env_key(k)
+            || v.chars().any(char::is_control)
+        {
+            return Err(BridgeError::InvalidEnv(k.clone()));
+        }
+        let upper = k.to_ascii_uppercase();
+        if FORBIDDEN_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+            || FORBIDDEN_ENV_KEYS.contains(&upper.as_str())
         {
             return Err(BridgeError::InvalidEnv(k.clone()));
         }
@@ -372,7 +910,7 @@ fn validate_env(env: &HashMap<String, String>) -> Result<(), BridgeError> {
     Ok(())
 }
 
-fn validate_mount(mount: &ExternalMount) -> Result<PrivateMount, BridgeError> {
+fn validate_mount(mount: &ExternalMount, is_microvm: bool) -> Result<PrivateMount, BridgeError> {
     let err = || BridgeError::InvalidMount(format!("{}:{}", mount.source, mount.destination));
     if !is_canonical_nonroot_abs_path(&mount.source)
         || !is_canonical_nonroot_abs_path(&mount.destination)
@@ -392,17 +930,27 @@ fn validate_mount(mount: &ExternalMount) -> Result<PrivateMount, BridgeError> {
     {
         return Err(err());
     }
+    if READ_ONLY_MOUNT_SOURCE_PREFIXES
+        .iter()
+        .any(|prefix| mount.source.starts_with(prefix))
+        && !mount.read_only
+    {
+        return Err(err());
+    }
     if PROHIBITED_MOUNT_DEST_PREFIXES
         .iter()
         .any(|prefix| path_matches_prefix(&mount.destination, prefix))
     {
         return Err(err());
     }
+    if mount.virtio_fs_dax && (!mount.read_only || !is_microvm) {
+        return Err(err());
+    }
     Ok(PrivateMount {
         source: mount.source.clone(),
         destination: mount.destination.clone(),
         read_only: mount.read_only,
-        virtio_fs_dax: mount.read_only && mount.virtio_fs_dax,
+        virtio_fs_dax: mount.virtio_fs_dax,
     })
 }
 
@@ -438,22 +986,38 @@ impl OrchestratorBridge for DefaultCriTranslator {
             None => None,
         };
 
-        let mounts = req
-            .mounts
-            .iter()
-            .map(validate_mount)
-            .collect::<Result<Vec<_>, _>>()?;
-
         let verified_proof = if req.runtime.trusted_workload {
-            match &self.trust_verifier {
-                Some(verifier) => Some(verifier.verify(req)?),
-                None => None,
-            }
+            let Some(verifier) = &self.trust_verifier else {
+                return Err(BridgeError::Mapper(MapperError::UnverifiedTrustedWorkload));
+            };
+            Some(verifier.verify(req)?)
         } else {
             None
         };
 
         let mapped = TierMapper::map_verified(&req.runtime, verified_proof.as_ref())?;
+        let is_microvm = matches!(
+            mapped.tier,
+            CotisTier::MicrovmEphemeral | CotisTier::MicrovmStateful
+        );
+
+        if req.mounts.len() > MAX_MOUNTS {
+            return Err(BridgeError::InvalidMount(
+                "mount count exceeds maximum".to_owned(),
+            ));
+        }
+        let mut seen_dests = HashSet::with_capacity(req.mounts.len());
+        let mut mounts = Vec::with_capacity(req.mounts.len());
+        for mount in &req.mounts {
+            let validated = validate_mount(mount, is_microvm)?;
+            if !seen_dests.insert(mount.destination.as_str()) {
+                return Err(BridgeError::InvalidMount(format!(
+                    "duplicate destination '{}'",
+                    mount.destination
+                )));
+            }
+            mounts.push(validated);
+        }
 
         Ok(AllocateCotisRequest {
             spec: Some(CotisSpec {
@@ -481,14 +1045,18 @@ impl OrchestratorBridge for DefaultCriTranslator {
 
 #[cfg(test)]
 mod tests {
-    use quatiara::v0::{CotisTier, DiskCacheMode};
-
     use super::*;
+
+    const PINNED_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn sample_pinned_image(name: &str) -> String {
+        format!("oci://registry.internal/{name}@sha256:{PINNED_DIGEST}")
+    }
 
     fn sample_microvm_request() -> ExternalSandboxRequest {
         ExternalSandboxRequest {
             sandbox_id: "pod-pg-01".to_owned(),
-            image_ref: "oci://registry.internal/postgres:17".to_owned(),
+            image_ref: sample_pinned_image("postgres"),
             command: vec!["/usr/bin/postgres".to_owned()],
             env: HashMap::from([("PGDATA".to_owned(), "/var/lib/pg/data".to_owned())]),
             runtime: RuntimeClassRequest {
@@ -511,7 +1079,7 @@ mod tests {
                     source: "/var/lib/ibitus/volumes/pg-data".to_owned(),
                     destination: "/var/lib/pg/data".to_owned(),
                     read_only: false,
-                    virtio_fs_dax: true,
+                    virtio_fs_dax: false,
                 },
             ],
             trust_attestation_b64: None,
@@ -542,25 +1110,50 @@ mod tests {
             virtio_fs_dax: false,
         }];
         assert!(translator.translate_allocate(&with_space).is_ok());
+
+        // Non-forbidden binaries starting with shell/tool stems (e.g., sha256sum) remain allowed.
+        let mut sha_cmd = sample_microvm_request();
+        sha_cmd.command = vec!["/usr/bin/sha256sum".to_owned()];
+        assert!(translator.translate_allocate(&sha_cmd).is_ok());
     }
 
     #[test]
-    fn enforces_ed25519_attestation_for_tier1_oci_and_resists_tampering() {
-        let signer = TrustAttestationSigner::generate().unwrap();
+    fn enforces_ed25519_attestation_envelope_rotation_expiry_and_tamper_resistance() {
+        let signer = TrustAttestationSigner::generate()
+            .unwrap()
+            .with_kid("kid-1")
+            .unwrap()
+            .with_scope("cluster-a")
+            .unwrap();
         assert!(format!("{signer:?}").contains("TrustAttestationSigner"));
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let signer_from_pkcs8 = TrustAttestationSigner::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let signer_k2 = TrustAttestationSigner::from_pkcs8(pkcs8.as_ref())
+            .unwrap()
+            .with_kid("kid-2")
+            .unwrap()
+            .with_scope("cluster-a")
+            .unwrap();
         assert_ne!(
             signer.public_key_bytes().unwrap(),
-            signer_from_pkcs8.public_key_bytes().unwrap()
+            signer_k2.public_key_bytes().unwrap()
         );
-        let verifier = signer.verifier().unwrap();
+        let verifier = signer
+            .verifier()
+            .unwrap()
+            .with_key("kid-2", signer_k2.public_key_bytes().unwrap())
+            .unwrap()
+            .with_max_ttl_ms(600_000)
+            .unwrap()
+            .with_max_clock_skew_ms(30_000);
+
+        let now = current_unix_ms().unwrap();
+        let nonce = generate_nonce_hex().unwrap();
 
         let mut req = ExternalSandboxRequest {
             sandbox_id: "oci-probe-01".to_owned(),
-            image_ref: "oci://local/probe".to_owned(),
+            image_ref: sample_pinned_image("probe"),
             command: vec!["/usr/libexec/ibitus/ibitus-cotis-probe".to_owned()],
-            env: HashMap::new(),
+            env: HashMap::from([("APP_MODE".to_owned(), "prod".to_owned())]),
             runtime: RuntimeClassRequest {
                 runtime_class: "ibitus-oci".to_owned(),
                 trusted_workload: true,
@@ -570,64 +1163,185 @@ mod tests {
                 pids_max: 32,
             },
             workload_spiffe_uri: Some("spiffe://ibitus.internal/workload/probe".to_owned()),
-            mounts: vec![],
+            mounts: vec![ExternalMount {
+                source: "/var/lib/ibitus/images/probe".to_owned(),
+                destination: "/opt/probe".to_owned(),
+                read_only: true,
+                virtio_fs_dax: false,
+            }],
             trust_attestation_b64: None,
         };
 
-        // Fail closed when translator lacks verifier or request lacks signature.
+        // Fail closed when translator lacks verifier or request lacks envelope.
         assert_eq!(
             DefaultCriTranslator::default().translate_allocate(&req),
             Err(BridgeError::Mapper(MapperError::UnverifiedTrustedWorkload))
         );
-        let verified_translator = DefaultCriTranslator::with_trust_verifier(verifier);
+        let verified_translator = DefaultCriTranslator::with_trust_verifier(verifier.clone());
         assert!(matches!(
             verified_translator.translate_allocate(&req),
             Err(BridgeError::InvalidTrustAttestation(_))
         ));
 
-        // Malformed base64 / wrong signature byte length fails closed.
-        req.trust_attestation_b64 = Some("not-valid-base64!!!".to_owned());
+        // Symmetric fail-closed behavior on MicroVM when trusted_workload == true.
+        let mut vm_claim = sample_microvm_request();
+        vm_claim.runtime.trusted_workload = true;
+        assert_eq!(
+            DefaultCriTranslator::default().translate_allocate(&vm_claim),
+            Err(BridgeError::Mapper(MapperError::UnverifiedTrustedWorkload))
+        );
         assert!(matches!(
-            verified_translator.translate_allocate(&req),
+            verified_translator.translate_allocate(&vm_claim),
             Err(BridgeError::InvalidTrustAttestation(_))
         ));
-        req.trust_attestation_b64 = Some(STANDARD.encode([9u8; 32]));
+        vm_claim.trust_attestation_b64 = Some(signer.sign(&vm_claim).unwrap());
+        let vm_spec = verified_translator
+            .translate_allocate(&vm_claim)
+            .unwrap()
+            .spec
+            .unwrap();
+        assert!(vm_spec.trusted_workload);
+
+        // Mutable image tag without @sha256:<64-hex> fails closed on both sign and verify.
+        let mut mutable_req = req.clone();
+        mutable_req.image_ref = "oci://local/probe:latest".to_owned();
+        assert!(!is_digest_pinned_image_ref(&mutable_req.image_ref));
         assert!(matches!(
-            verified_translator.translate_allocate(&req),
+            signer.sign(&mutable_req),
+            Err(BridgeError::InvalidTrustAttestation(_))
+        ));
+        assert!(matches!(
+            verifier.verify_at(&mutable_req, now),
             Err(BridgeError::InvalidTrustAttestation(_))
         ));
 
-        // Valid signature passes Tier 1 OCI.
-        req.trust_attestation_b64 = Some(signer.sign(&req));
+        // Invalid base64 / wrong JSON / oversized envelope / wrong signature length fail closed.
+        for bad_env in [
+            "not-valid-base64!!!".to_owned(),
+            STANDARD.encode(b"not-json"),
+            "A".repeat(12_000),
+        ] {
+            let mut r = req.clone();
+            r.trust_attestation_b64 = Some(bad_env);
+            assert!(matches!(
+                verified_translator.translate_allocate(&r),
+                Err(BridgeError::InvalidTrustAttestation(_))
+            ));
+        }
+
+        // Valid envelopes from both kid-1 and rotated kid-2 pass.
+        req.trust_attestation_b64 = Some(signer.sign(&req).unwrap());
         let ok = verified_translator.translate_allocate(&req).unwrap();
         let spec = ok.spec.unwrap();
         assert_eq!(spec.tier, CotisTier::Oci as i32);
         assert!(spec.trusted_workload);
 
-        // Tampering with sandbox_id, image_ref, runtime_class, or SPIFFE invalidates signature.
-        let mut tampered = req.clone();
-        tampered.image_ref = "oci://evil/override".to_owned();
+        let mut rotated = req.clone();
+        rotated.trust_attestation_b64 = Some(signer_k2.sign(&rotated).unwrap());
+        assert!(verified_translator.translate_allocate(&rotated).is_ok());
+
+        // Tampering with image_ref, command, env, mounts, or limits invalidates the signature.
+        let mut t_img = req.clone();
+        t_img.image_ref = sample_pinned_image("evil");
+        let mut t_cmd = req.clone();
+        t_cmd.command.push("--shell".to_owned());
+        let mut t_env = req.clone();
+        t_env.env.insert("APP_MODE".to_owned(), "debug".to_owned());
+        let mut t_mnt = req.clone();
+        t_mnt.mounts[0].destination = "/opt/evil".to_owned();
+        let mut t_lim = req.clone();
+        t_lim.runtime.memory_max_bytes = 128 * 1024 * 1024;
+        for tampered in [t_img, t_cmd, t_env, t_mnt, t_lim] {
+            assert!(matches!(
+                verified_translator.translate_allocate(&tampered),
+                Err(BridgeError::InvalidTrustAttestation(_))
+            ));
+        }
+
+        // Envelope metadata checks: wrong version, unknown kid, wrong scope, short nonce,
+        // expired, future-issued beyond skew, excessive TTL, wrong sig len.
+        let mut env_bad_ver = signer.sign_envelope_at(&req, now, 60_000, &nonce).unwrap();
+        env_bad_ver.version = 1;
+        let mut env_unknown_kid = signer.sign_envelope_at(&req, now, 60_000, &nonce).unwrap();
+        env_unknown_kid.kid = "kid-unknown".to_owned();
+        let mut env_bad_sig = signer.sign_envelope_at(&req, now, 60_000, &nonce).unwrap();
+        env_bad_sig.signature_b64 = STANDARD.encode([9u8; 32]);
+        let mut env_short_nonce = signer.sign_envelope_at(&req, now, 60_000, &nonce).unwrap();
+        env_short_nonce.nonce = "short".to_owned();
+        let mut env_inverted = signer.sign_envelope_at(&req, now, 60_000, &nonce).unwrap();
+        env_inverted.expires_unix_ms = env_inverted.issued_unix_ms;
+        for bad in [
+            env_bad_ver,
+            env_unknown_kid,
+            env_bad_sig,
+            env_short_nonce,
+            env_inverted,
+        ] {
+            let mut r = req.clone();
+            r.trust_attestation_b64 = Some(STANDARD.encode(serde_json::to_vec(&bad).unwrap()));
+            assert!(matches!(
+                verifier.verify_at(&r, now),
+                Err(BridgeError::InvalidTrustAttestation(_))
+            ));
+        }
+
+        let mut wrong_scope_req = req.clone();
+        let other_scope_signer = signer.with_scope("cluster-b").unwrap();
+        wrong_scope_req.trust_attestation_b64 = Some(
+            other_scope_signer
+                .sign_at(&wrong_scope_req, now, 60_000, &nonce)
+                .unwrap(),
+        );
         assert!(matches!(
-            verified_translator.translate_allocate(&tampered),
+            verifier.verify_at(&wrong_scope_req, now),
             Err(BridgeError::InvalidTrustAttestation(_))
         ));
 
-        let mut wrong_key_req = req;
-        wrong_key_req.trust_attestation_b64 = Some(signer_from_pkcs8.sign(&wrong_key_req));
+        let mut expired_req = req.clone();
+        expired_req.trust_attestation_b64 = Some(
+            signer_k2
+                .sign_at(&expired_req, now.saturating_sub(120_000), 60_000, &nonce)
+                .unwrap(),
+        );
         assert!(matches!(
-            verified_translator.translate_allocate(&wrong_key_req),
+            verifier.verify_at(&expired_req, now),
             Err(BridgeError::InvalidTrustAttestation(_))
         ));
 
-        // Self-attested boolean on Firecracker without verifier never propagates true.
-        let mut vm_claim = sample_microvm_request();
-        vm_claim.runtime.trusted_workload = true;
-        let vm_spec = DefaultCriTranslator::default()
-            .translate_allocate(&vm_claim)
-            .unwrap()
-            .spec
-            .unwrap();
-        assert!(!vm_spec.trusted_workload);
+        let mut future_req = req.clone();
+        future_req.trust_attestation_b64 = Some(
+            signer_k2
+                .sign_at(&future_req, now + 60_000, 60_000, &nonce)
+                .unwrap(),
+        );
+        assert!(matches!(
+            verifier.verify_at(&future_req, now),
+            Err(BridgeError::InvalidTrustAttestation(_))
+        ));
+
+        let mut long_ttl_req = req;
+        long_ttl_req.trust_attestation_b64 = Some(
+            signer_k2
+                .sign_at(&long_ttl_req, now, 900_000, &nonce)
+                .unwrap(),
+        );
+        assert!(matches!(
+            verifier.verify_at(&long_ttl_req, now),
+            Err(BridgeError::InvalidTrustAttestation(_))
+        ));
+
+        assert!(matches!(
+            TrustedWorkloadVerifier::from_key_set(BTreeMap::new()),
+            Err(BridgeError::InvalidTrustAttestation(_))
+        ));
+        assert!(matches!(
+            verifier.clone().with_max_ttl_ms(0),
+            Err(BridgeError::InvalidTrustAttestation(_))
+        ));
+        assert!(matches!(
+            verifier.with_key("bad kid", [1u8; 32]),
+            Err(BridgeError::InvalidTrustAttestation(_))
+        ));
     }
 
     #[test]
@@ -690,7 +1404,7 @@ mod tests {
             ));
         }
 
-        // Forbidden / non-canonical / shell commands and NUL args.
+        // Forbidden / non-canonical / shell / loader / wrapper / interpreter commands and NUL args.
         for bad_cmd in [
             vec![],
             vec!["postgres".to_owned()],
@@ -700,9 +1414,23 @@ mod tests {
             vec!["/bin/../usr/bin/true".to_owned()],
             vec!["/bin/sh".to_owned()],
             vec!["/usr/local/bin/SH".to_owned()],
+            vec!["/bin/sh.static".to_owned()],
+            vec!["/usr/bin/bash-5.2".to_owned()],
+            vec!["/usr/bin/rbash".to_owned()],
             vec!["/usr/bin/env".to_owned()],
             vec!["/bin/busybox".to_owned()],
             vec!["/usr/sbin/sshd".to_owned()],
+            vec!["/lib64/ld-linux-x86-64.so.2".to_owned()],
+            vec!["/lib/ld-musl-x86_64.so.1".to_owned()],
+            vec!["/usr/bin/timeout".to_owned()],
+            vec!["/usr/bin/nice".to_owned()],
+            vec!["/usr/bin/xargs".to_owned()],
+            vec!["/usr/bin/stdbuf".to_owned()],
+            vec!["/usr/bin/strace".to_owned()],
+            vec!["/usr/bin/python3.12".to_owned()],
+            vec!["/usr/bin/perl5.38".to_owned()],
+            vec!["/usr/bin/ruby3.3".to_owned()],
+            vec!["/usr/bin/node".to_owned()],
             vec!["/bin\\sleep".to_owned()],
             vec!["/usr/bin/app\nevil".to_owned()],
             vec!["/usr/bin/app\x7fevil".to_owned()],
@@ -711,30 +1439,60 @@ mod tests {
         ] {
             let mut r = sample_microvm_request();
             r.command = bad_cmd;
-            assert!(matches!(
-                translator.translate_allocate(&r),
-                Err(BridgeError::InvalidCommand(_))
-            ));
+            assert!(
+                matches!(
+                    translator.translate_allocate(&r),
+                    Err(BridgeError::InvalidCommand(_))
+                ),
+                "expected InvalidCommand"
+            );
         }
 
-        // Forbidden environment variables (`LD_*`, `=`, NUL, control chars, whitespace).
+        // Forbidden environment variables (dangerous loaders/runtimes, non-POSIX keys, controls).
         for (k, v) in [
             ("", "val"),
             ("A=B", "val"),
+            ("1BAD", "val"),
+            ("bad-key", "val"),
             ("LD_PRELOAD", "/tmp/evil.so"),
             ("ld_library_path", "/tmp"),
+            ("GCONV_PATH", "/tmp"),
+            ("GLIBC_TUNABLES", "glibc.malloc.check=1"),
+            ("PYTHONPATH", "/tmp"),
+            ("NODE_OPTIONS", "--require=/tmp/x.js"),
+            ("PERL5OPT", "-Mstrict"),
+            ("RUBYOPT", "-r/tmp/x"),
+            ("JAVA_TOOL_OPTIONS", "-javaagent:/tmp/x.jar"),
+            ("BASH_ENV", "/tmp/x"),
+            ("ENV", "/tmp/x"),
+            ("IFS", ":"),
             ("BAD\nKEY", "val"),
             ("BAD KEY", "val"),
             ("BAD\x7fKEY", "val"),
             ("OK", "val\0nul"),
+            ("OK", "val\nnewline"),
+            ("OK", "val\x1besc"),
         ] {
             let mut r = sample_microvm_request();
             r.env = HashMap::from([(k.to_owned(), v.to_owned())]);
-            assert!(matches!(
-                translator.translate_allocate(&r),
-                Err(BridgeError::InvalidEnv(_))
-            ));
+            assert!(
+                matches!(
+                    translator.translate_allocate(&r),
+                    Err(BridgeError::InvalidEnv(_))
+                ),
+                "expected InvalidEnv for {k}"
+            );
         }
+
+        // Unbounded env entry count fails closed.
+        let mut too_many_env = sample_microvm_request();
+        too_many_env.env = (0..=MAX_ENV_ENTRIES)
+            .map(|i| (format!("VAR_{i}"), "ok".to_owned()))
+            .collect();
+        assert!(matches!(
+            translator.translate_allocate(&too_many_env),
+            Err(BridgeError::InvalidEnv(_))
+        ));
 
         // SPIFFE errors & non-workload paths.
         for malformed in [
@@ -787,6 +1545,7 @@ mod tests {
             ("/var/lib/ibitus/volumes/a", "/proc"),
             ("/var/lib/ibitus/volumes/a", "/dev/shm"),
             ("/var/lib/ibitus/volumes/a", "/.old_root/escape"),
+            ("/var/lib/ibitus/volumes/a", "/run"),
             ("/var/lib/ibitus/volumes/a", "/run/ibitus/hijack"),
         ] {
             let mut r = sample_microvm_request();
@@ -806,5 +1565,68 @@ mod tests {
                 bad_mount.1
             );
         }
+
+        // RW mounts of immutable image/shared trees fail closed.
+        for ro_src in ["/var/lib/ibitus/images/pg", "/var/lib/ibitus/shared/models"] {
+            let mut r = sample_microvm_request();
+            r.mounts = vec![ExternalMount {
+                source: ro_src.to_owned(),
+                destination: "/opt/data".to_owned(),
+                read_only: false,
+                virtio_fs_dax: false,
+            }];
+            assert!(matches!(
+                translator.translate_allocate(&r),
+                Err(BridgeError::InvalidMount(_))
+            ));
+        }
+
+        // Duplicate mount destinations fail closed.
+        let mut dup_mount = sample_microvm_request();
+        dup_mount.mounts = vec![
+            ExternalMount {
+                source: "/var/lib/ibitus/volumes/a".to_owned(),
+                destination: "/var/lib/dup".to_owned(),
+                read_only: true,
+                virtio_fs_dax: false,
+            },
+            ExternalMount {
+                source: "/var/lib/ibitus/volumes/b".to_owned(),
+                destination: "/var/lib/dup".to_owned(),
+                read_only: true,
+                virtio_fs_dax: false,
+            },
+        ];
+        assert!(matches!(
+            translator.translate_allocate(&dup_mount),
+            Err(BridgeError::InvalidMount(_))
+        ));
+
+        // virtio_fs_dax on RW mount or non-MicroVM tier fails closed (never silently cleared).
+        let mut rw_dax = sample_microvm_request();
+        rw_dax.mounts = vec![ExternalMount {
+            source: "/var/lib/ibitus/volumes/pg-data".to_owned(),
+            destination: "/var/lib/pg/data".to_owned(),
+            read_only: false,
+            virtio_fs_dax: true,
+        }];
+        assert!(matches!(
+            translator.translate_allocate(&rw_dax),
+            Err(BridgeError::InvalidMount(_))
+        ));
+
+        let mut wasi_dax = sample_microvm_request();
+        wasi_dax.runtime.runtime_class = "ibitus-wasi".to_owned();
+        wasi_dax.runtime.requires_io_uring = false;
+        wasi_dax.mounts = vec![ExternalMount {
+            source: "/var/lib/ibitus/images/wasi".to_owned(),
+            destination: "/opt/wasi".to_owned(),
+            read_only: true,
+            virtio_fs_dax: true,
+        }];
+        assert!(matches!(
+            translator.translate_allocate(&wasi_dax),
+            Err(BridgeError::InvalidMount(_))
+        ));
     }
 }

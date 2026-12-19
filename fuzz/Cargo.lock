@@ -172,6 +172,7 @@ dependencies = [
  "quatiara",
  "rustls",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "tonic",
