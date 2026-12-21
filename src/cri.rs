@@ -1110,6 +1110,7 @@ impl OrchestratorBridge for DefaultCriTranslator {
                 requires_io_uring: req.runtime.requires_io_uring,
                 disk_cache_mode: mapped.disk_cache_mode as i32,
                 workload_spiffe_id,
+                trust_attestation: Vec::new(),
             }),
         })
     }
