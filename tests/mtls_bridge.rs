@@ -222,6 +222,14 @@ impl CotisService for MockCotisServer {
     ) -> Result<Response<AttachDebugCotisResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
+    type OpenDebugSessionStream =
+        tokio_stream::wrappers::ReceiverStream<Result<quatiara::v0::DebugSessionOutput, Status>>;
+    async fn open_debug_session(
+        &self,
+        _: Request<tonic::Streaming<quatiara::v0::DebugSessionInput>>,
+    ) -> Result<Response<Self::OpenDebugSessionStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
 }
 
 struct TestPki {
