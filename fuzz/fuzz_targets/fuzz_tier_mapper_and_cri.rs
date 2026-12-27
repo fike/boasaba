@@ -159,8 +159,12 @@ fn assert_valid_spec(
     if !verified {
         assert_ne!(s.tier, CotisTier::Oci as i32);
         assert!(!s.trusted_workload);
+        assert!(s.trust_attestation.is_empty());
     } else if s.tier == CotisTier::Oci as i32 {
         assert!(req.runtime.trusted_workload && s.trusted_workload);
+        assert!(!s.trust_attestation.is_empty());
+    } else {
+        assert_eq!(s.trusted_workload, !s.trust_attestation.is_empty());
     }
 }
 

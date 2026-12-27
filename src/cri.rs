@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CRI / Nomad external sandbox translation into `quatiara::v0::AllocateCotisRequest`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand::SystemRandom;
@@ -11,8 +10,9 @@ use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublic
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use quatiara::spiffe::{SpiffeError, SpiffeId};
-use quatiara::v0::{
-    AllocateCotisRequest, CotisSpec, CotisTier, DiskCacheMode, PrivateMount, ResourceLimits,
+use quatiara::v0::{AllocateCotisRequest, CotisSpec, CotisTier, PrivateMount, ResourceLimits};
+use quatiara::validation::{
+    ValidationError, validate_private_mounts, validate_workload_command, validate_workload_env,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -21,7 +21,8 @@ use crate::tier_mapper::{MapperError, RuntimeClassRequest, TierMapper, VerifiedT
 
 /// Version tag embedded in signed Tier-1 provenance attestation envelopes.
 pub const TRUST_ATTESTATION_ENVELOPE_VERSION: u8 = 2;
-const TRUST_ATTESTATION_DOMAIN_V2: &[u8] = b"ibitus.boasaba.tier1-trust.v2\0";
+/// Domain-separation prefix for `CotisSpec`-verifiable Tier-1 provenance attestation envelopes.
+pub const TRUST_ATTESTATION_DOMAIN_V2: &[u8] = b"ibitus.cotis.trust-attestation.v2\0";
 /// Default signing key identifier (`kid`) used by single-key constructors.
 pub const DEFAULT_ATTESTATION_KEY_ID: &str = "default";
 /// Default cluster/node attestation scope used by [`TrustAttestationSigner`].
@@ -38,121 +39,14 @@ const MAX_ATTESTATION_KID_BYTES: usize = 128;
 const MAX_ATTESTATION_SCOPE_BYTES: usize = 256;
 const MIN_ATTESTATION_NONCE_BYTES: usize = 16;
 const MAX_ATTESTATION_NONCE_BYTES: usize = 128;
-const MAX_COMMAND_ARGS: usize = 256;
-const MAX_ARG_BYTES: usize = 8192;
-const MAX_ENV_ENTRIES: usize = 128;
-const MAX_ENV_KEY_BYTES: usize = 256;
-const MAX_ENV_VALUE_BYTES: usize = 8192;
-const MAX_MOUNTS: usize = 64;
 
+/// Shared workload validation policy constants re-exported from `quatiara::validation`.
+pub use quatiara::validation::{
+    ALLOWED_MOUNT_SOURCE_PREFIXES, FORBIDDEN_BASENAMES, PROHIBITED_MOUNT_DEST_PREFIXES,
+    PROHIBITED_MOUNT_SOURCE_PREFIXES, READ_ONLY_MOUNT_SOURCE_PREFIXES,
+};
 /// System Cotis names and privileged node aliases shared with `quatiara`.
 pub use quatiara::{RESERVED_COTIS_NAMES, SYSTEM_COTIS_NAMES};
-
-/// Executable basenames unconditionally prohibited inside Cotis commands regardless of path prefix.
-pub const FORBIDDEN_BASENAMES: &[&str] = &[
-    "sh", "bash", "rbash", "ash", "dash", "zsh", "ksh", "mksh", "pdksh", "csh", "tcsh", "fish",
-    "nu", "nushell", "pwsh", "oil", "osh", "yash", "elvish", "busybox", "toybox", "env", "ssh",
-    "sshd", "sudo", "su", "doas", "pkexec", "chroot", "unshare", "nsenter", "setpriv", "mount",
-    "umount", "kmod", "insmod", "modprobe", "kexec", "ld.so", "ld-linux", "ld-musl", "timeout",
-    "nice", "nohup", "xargs", "stdbuf", "strace", "ltrace", "gdb", "lldb", "script", "find", "awk",
-    "gawk", "mawk", "nawk", "sed", "expect", "socat", "nc", "ncat", "netcat", "python", "python2",
-    "python3", "perl", "ruby", "irb", "node", "nodejs", "deno", "bun", "php", "lua", "luajit",
-    "tclsh", "wish",
-];
-
-const FORBIDDEN_LOADER_PREFIXES: &[&str] = &["ld-linux", "ld-musl", "ld.so", "ld64.so"];
-
-const FORBIDDEN_VERSIONED_STEMS: &[&str] = &[
-    "sh", "bash", "rbash", "ash", "dash", "zsh", "ksh", "mksh", "csh", "tcsh", "fish", "busybox",
-    "toybox", "python", "perl", "ruby", "node", "php", "lua", "tclsh", "awk", "gawk", "sed", "gdb",
-];
-
-const FORBIDDEN_ENV_PREFIXES: &[&str] = &[
-    "LD_",
-    "DYLD_",
-    "PYTHON",
-    "PERL5",
-    "RUBY",
-    "NODE_",
-    "JAVA_",
-    "_JAVA_",
-    "GCONV_",
-    "GLIBC_",
-    "BASH_FUNC_",
-];
-
-const FORBIDDEN_ENV_KEYS: &[&str] = &[
-    "GCONV_PATH",
-    "GLIBC_TUNABLES",
-    "PYTHONPATH",
-    "PYTHONSTARTUP",
-    "PYTHONHOME",
-    "PYTHONUSERBASE",
-    "NODE_OPTIONS",
-    "NODE_PATH",
-    "PERL5OPT",
-    "PERL5LIB",
-    "PERLLIB",
-    "PERLOPT",
-    "RUBYOPT",
-    "RUBYLIB",
-    "JAVA_TOOL_OPTIONS",
-    "_JAVA_OPTIONS",
-    "JDK_JAVA_OPTIONS",
-    "BASH_ENV",
-    "ENV",
-    "IFS",
-    "CDPATH",
-    "GLOBIGNORE",
-    "PROMPT_COMMAND",
-    "SHELLOPTS",
-    "BASHOPTS",
-    "PS4",
-    "HOSTALIASES",
-    "LOCPATH",
-    "NLSPATH",
-    "TMPDIR",
-    "MALLOC_CHECK_",
-    "GETCONF_DIR",
-    "RESOLV_HOST_CONF",
-    "RES_OPTIONS",
-    "LOCALDOMAIN",
-    "TZDIR",
-    "ZDOTDIR",
-    "FPATH",
-];
-
-/// Host source directory prefixes permitted for external workload private mounts.
-pub const ALLOWED_MOUNT_SOURCE_PREFIXES: &[&str] = &[
-    "/var/lib/ibitus/volumes/",
-    "/var/lib/ibitus/images/",
-    "/var/lib/ibitus/shared/",
-];
-
-/// Host source directory prefixes that must always be mounted read-only.
-pub const READ_ONLY_MOUNT_SOURCE_PREFIXES: &[&str] =
-    &["/var/lib/ibitus/images/", "/var/lib/ibitus/shared/"];
-
-/// Sensitive host source path prefixes unconditionally prohibited for workload mounts.
-pub const PROHIBITED_MOUNT_SOURCE_PREFIXES: &[&str] = &[
-    "/proc",
-    "/sys",
-    "/dev",
-    "/run",
-    "/run/ibitus",
-    "/etc",
-    "/boot",
-    "/root",
-    "/usr/lib/ibitus/certs",
-    "/var/lib/ibitus/aron",
-    "/var/lib/ibitus/tecus",
-    "/var/lib/ibitus/pisasu",
-    "/var/lib/ibitus/pisan",
-];
-
-/// Sensitive container destination path prefixes managed internally by the Cotis runtime.
-pub const PROHIBITED_MOUNT_DEST_PREFIXES: &[&str] =
-    &["/proc", "/sys", "/dev", "/.old_root", "/run"];
 
 /// Mount request supplied by an external orchestrator (always translated without 9P).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,30 +191,23 @@ pub fn is_digest_pinned_image_ref(image_ref: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn disk_cache_mode_tag(mode: Option<DiskCacheMode>) -> u8 {
-    match mode {
-        None => 0,
-        Some(DiskCacheMode::Unspecified) => 1,
-        Some(DiskCacheMode::Writeback) => 2,
-        Some(DiskCacheMode::Writethrough) => 3,
-        Some(DiskCacheMode::DirectSync) => 4,
-    }
-}
-
-/// Canonical domain-separated payload signed by [`TrustAttestationSigner`] and verified by
-/// [`TrustedWorkloadVerifier`].
+/// Canonical domain-separated payload over a [`CotisSpec`] verified by both `boasaba` and `ocad`.
 ///
 /// Covers envelope metadata (`version`, `kid`, `scope`, `issued_unix_ms`, `expires_unix_ms`,
-/// `nonce`) plus all security-relevant sandbox fields (`sandbox_id`, `image_ref`, `runtime_class`,
-/// `workload_spiffe_uri`, `command`, sorted `env`, `mounts`, and `runtime` limits/flags).
-pub fn canonical_trust_payload(
-    req: &ExternalSandboxRequest,
+/// `nonce`) plus all security-relevant `CotisSpec` fields (`cotis_id`, `tier`, `image_ref`,
+/// `workload_spiffe_id`, `command`, sorted `env`, `mounts`, `limits`, `requires_io_uring`, and
+/// `disk_cache_mode`).
+pub fn canonical_cotis_spec_trust_payload(
+    spec: &CotisSpec,
     kid: &str,
     scope: &str,
     issued_unix_ms: u64,
     expires_unix_ms: u64,
     nonce: &str,
 ) -> Result<Vec<u8>, BridgeError> {
+    let limits = spec.limits.as_ref().ok_or_else(|| {
+        BridgeError::InvalidTrustAttestation("CotisSpec.limits is required for signing".to_owned())
+    })?;
     let mut payload = Vec::with_capacity(256);
     payload.extend_from_slice(TRUST_ATTESTATION_DOMAIN_V2);
     payload.push(TRUST_ATTESTATION_ENVELOPE_VERSION);
@@ -329,26 +216,27 @@ pub fn canonical_trust_payload(
     payload.extend_from_slice(&issued_unix_ms.to_le_bytes());
     payload.extend_from_slice(&expires_unix_ms.to_le_bytes());
     push_len_prefixed(&mut payload, nonce.as_bytes())?;
-    push_len_prefixed(&mut payload, req.sandbox_id.as_bytes())?;
-    push_len_prefixed(&mut payload, req.image_ref.as_bytes())?;
-    push_len_prefixed(&mut payload, req.runtime.runtime_class.as_bytes())?;
-    match req.workload_spiffe_uri.as_deref() {
-        Some(uri) => {
+    push_len_prefixed(&mut payload, spec.cotis_id.as_bytes())?;
+    payload.extend_from_slice(&spec.tier.to_le_bytes());
+    push_len_prefixed(&mut payload, spec.image_ref.as_bytes())?;
+    match spec.workload_spiffe_id.as_ref() {
+        Some(spiffe) => {
             payload.push(1);
-            push_len_prefixed(&mut payload, uri.as_bytes())?;
+            push_len_prefixed(&mut payload, spiffe.trust_domain.as_bytes())?;
+            push_len_prefixed(&mut payload, spiffe.path.as_bytes())?;
         }
         None => payload.push(0),
     }
 
-    let cmd_len = u32::try_from(req.command.len()).map_err(|_| {
+    let cmd_len = u32::try_from(spec.command.len()).map_err(|_| {
         BridgeError::InvalidTrustAttestation("command argument count exceeds u32".to_owned())
     })?;
     payload.extend_from_slice(&cmd_len.to_le_bytes());
-    for arg in &req.command {
+    for arg in &spec.command {
         push_len_prefixed(&mut payload, arg.as_bytes())?;
     }
 
-    let mut env_entries: Vec<(&str, &str)> = req
+    let mut env_entries: Vec<(&str, &str)> = spec
         .env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -363,42 +251,75 @@ pub fn canonical_trust_payload(
         push_len_prefixed(&mut payload, v.as_bytes())?;
     }
 
-    let mounts_len = u32::try_from(req.mounts.len())
+    let mounts_len = u32::try_from(spec.mounts.len())
         .map_err(|_| BridgeError::InvalidTrustAttestation("mount count exceeds u32".to_owned()))?;
     payload.extend_from_slice(&mounts_len.to_le_bytes());
-    for mount in &req.mounts {
+    for mount in &spec.mounts {
         push_len_prefixed(&mut payload, mount.source.as_bytes())?;
         push_len_prefixed(&mut payload, mount.destination.as_bytes())?;
         payload.push(u8::from(mount.read_only));
         payload.push(u8::from(mount.virtio_fs_dax));
     }
 
-    payload.extend_from_slice(&req.runtime.memory_max_bytes.to_le_bytes());
-    payload.extend_from_slice(&req.runtime.pids_max.to_le_bytes());
-    payload.push(u8::from(req.runtime.requires_io_uring));
-    payload.push(disk_cache_mode_tag(req.runtime.disk_cache_mode));
-    match req.runtime.cpu_quota_micros {
-        Some(v) => {
-            payload.push(1);
-            payload.extend_from_slice(&v.to_le_bytes());
-        }
-        None => payload.push(0),
-    }
-    match req.runtime.cpu_period_micros {
-        Some(v) => {
-            payload.push(1);
-            payload.extend_from_slice(&v.to_le_bytes());
-        }
-        None => payload.push(0),
-    }
-    match req.runtime.io_weight {
-        Some(v) => {
-            payload.push(1);
-            payload.extend_from_slice(&v.to_le_bytes());
-        }
-        None => payload.push(0),
-    }
+    payload.extend_from_slice(&limits.memory_max_bytes.to_le_bytes());
+    payload.extend_from_slice(&limits.cpu_quota_micros.to_le_bytes());
+    payload.extend_from_slice(&limits.cpu_period_micros.to_le_bytes());
+    payload.extend_from_slice(&limits.pids_max.to_le_bytes());
+    payload.extend_from_slice(&limits.io_weight.to_le_bytes());
+    payload.push(u8::from(spec.requires_io_uring));
+    payload.extend_from_slice(&spec.disk_cache_mode.to_le_bytes());
     Ok(payload)
+}
+
+/// Canonical domain-separated payload signed by [`TrustAttestationSigner`] and verified by
+/// [`TrustedWorkloadVerifier`].
+///
+/// Deterministically maps `req` into its equivalent [`CotisSpec`] fields and delegates to
+/// [`canonical_cotis_spec_trust_payload`] so `boasaba` and `ocad` verify identical bytes.
+pub fn canonical_trust_payload(
+    req: &ExternalSandboxRequest,
+    kid: &str,
+    scope: &str,
+    issued_unix_ms: u64,
+    expires_unix_ms: u64,
+    nonce: &str,
+) -> Result<Vec<u8>, BridgeError> {
+    let mapped = TierMapper::map_verified(&req.runtime, Some(&VerifiedTrustProof::new()))?;
+    let workload_spiffe_id = match req.workload_spiffe_uri.as_deref() {
+        Some(uri) => Some(SpiffeId::parse(uri)?.to_proto()),
+        None => None,
+    };
+    let mounts = req
+        .mounts
+        .iter()
+        .map(|m| PrivateMount {
+            source: m.source.clone(),
+            destination: m.destination.clone(),
+            read_only: m.read_only,
+            virtio_fs_dax: m.virtio_fs_dax,
+        })
+        .collect();
+    let spec = CotisSpec {
+        cotis_id: req.sandbox_id.clone(),
+        tier: mapped.tier as i32,
+        image_ref: req.image_ref.clone(),
+        command: req.command.clone(),
+        env: req.env.clone(),
+        limits: Some(ResourceLimits {
+            memory_max_bytes: req.runtime.memory_max_bytes,
+            cpu_quota_micros: mapped.cpu_quota_micros,
+            cpu_period_micros: mapped.cpu_period_micros,
+            pids_max: req.runtime.pids_max,
+            io_weight: u64::from(mapped.io_weight),
+        }),
+        mounts,
+        trusted_workload: req.runtime.trusted_workload,
+        requires_io_uring: req.runtime.requires_io_uring,
+        disk_cache_mode: mapped.disk_cache_mode as i32,
+        workload_spiffe_id,
+        trust_attestation: Vec::new(),
+    };
+    canonical_cotis_spec_trust_payload(&spec, kid, scope, issued_unix_ms, expires_unix_ms, nonce)
 }
 
 /// Verifies versioned Ed25519 `trusted_workload` provenance envelopes against one or more pinned
@@ -499,12 +420,32 @@ impl TrustedWorkloadVerifier {
         self.verify_at(req, current_unix_ms()?)
     }
 
+    /// Verifies `req.trust_attestation_b64` against the current system wall clock and returns the
+    /// verified decoded JSON envelope bytes for forwarding in `CotisSpec.trust_attestation`.
+    pub fn verify_and_extract(
+        &self,
+        req: &ExternalSandboxRequest,
+    ) -> Result<(VerifiedTrustProof, Vec<u8>), BridgeError> {
+        self.verify_and_extract_at(req, current_unix_ms()?)
+    }
+
     /// Verifies `req.trust_attestation_b64` against an explicit `now_unix_ms` timestamp.
     pub fn verify_at(
         &self,
         req: &ExternalSandboxRequest,
         now_unix_ms: u64,
     ) -> Result<VerifiedTrustProof, BridgeError> {
+        self.verify_and_extract_at(req, now_unix_ms)
+            .map(|(proof, _)| proof)
+    }
+
+    /// Verifies `req.trust_attestation_b64` against an explicit `now_unix_ms` timestamp and returns
+    /// the verified decoded JSON envelope bytes for forwarding in `CotisSpec.trust_attestation`.
+    pub fn verify_and_extract_at(
+        &self,
+        req: &ExternalSandboxRequest,
+        now_unix_ms: u64,
+    ) -> Result<(VerifiedTrustProof, Vec<u8>), BridgeError> {
         if !is_digest_pinned_image_ref(&req.image_ref) {
             return Err(BridgeError::InvalidTrustAttestation(
                 "trusted_workload image_ref must be pinned with @sha256:<64-hex>".to_owned(),
@@ -625,7 +566,7 @@ impl TrustedWorkloadVerifier {
             .map_err(|_| {
                 BridgeError::InvalidTrustAttestation("Ed25519 signature verification failed".into())
             })?;
-        Ok(VerifiedTrustProof::new())
+        Ok((VerifiedTrustProof::new(), env_json))
     }
 }
 
@@ -874,23 +815,6 @@ fn is_valid_sandbox_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-fn is_canonical_nonroot_abs_path(raw: &str) -> bool {
-    if raw.is_empty()
-        || !raw.starts_with('/')
-        || raw.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\')
-    {
-        return false;
-    }
-    !raw.split('/')
-        .skip(1)
-        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-}
-
-fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    let trimmed = prefix.trim_end_matches('/');
-    path == trimmed || path.starts_with(&format!("{trimmed}/"))
-}
-
 fn validate_image_ref(image_ref: &str) -> Result<(), BridgeError> {
     if image_ref
         .chars()
@@ -902,124 +826,20 @@ fn validate_image_ref(image_ref: &str) -> Result<(), BridgeError> {
     Ok(())
 }
 
-fn is_forbidden_basename(lower: &str) -> bool {
-    if FORBIDDEN_BASENAMES.contains(&lower) {
-        return true;
-    }
-    if FORBIDDEN_LOADER_PREFIXES
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
-    {
-        return true;
-    }
-    FORBIDDEN_VERSIONED_STEMS.iter().any(|stem| {
-        lower
-            .strip_prefix(stem)
-            .and_then(|rest| rest.bytes().next())
-            .is_some_and(|b| matches!(b, b'.' | b'-' | b'_') || b.is_ascii_digit())
-    })
-}
-
 fn validate_command(command: &[String]) -> Result<(), BridgeError> {
-    if command.len() > MAX_COMMAND_ARGS {
-        return Err(BridgeError::InvalidCommand("<too many args>".to_owned()));
-    }
-    let Some(bin) = command.first() else {
-        return Err(BridgeError::InvalidCommand("<empty>".to_owned()));
-    };
-    if !is_canonical_nonroot_abs_path(bin) {
-        return Err(BridgeError::InvalidCommand(bin.clone()));
-    }
-    let Some(basename) = Path::new(bin).file_name().and_then(|s| s.to_str()) else {
-        return Err(BridgeError::InvalidCommand(bin.clone()));
-    };
-    let lower = basename.to_ascii_lowercase();
-    if is_forbidden_basename(&lower) {
-        return Err(BridgeError::InvalidCommand(bin.clone()));
-    }
-    for arg in command {
-        if arg.len() > MAX_ARG_BYTES || arg.bytes().any(|b| b == 0) {
-            return Err(BridgeError::InvalidCommand(bin.clone()));
-        }
-    }
-    Ok(())
-}
-
-fn is_valid_posix_env_key(key: &str) -> bool {
-    let mut bytes = key.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    validate_workload_command(command).map_err(|err| match err {
+        ValidationError::InvalidCommand(msg) => BridgeError::InvalidCommand(msg),
+        other => BridgeError::InvalidCommand(other.to_string()),
+    })
 }
 
 fn validate_env(env: &HashMap<String, String>) -> Result<(), BridgeError> {
-    if env.len() > MAX_ENV_ENTRIES {
-        return Err(BridgeError::InvalidEnv("<too many env entries>".to_owned()));
-    }
-    for (k, v) in env {
-        if k.len() > MAX_ENV_KEY_BYTES
-            || v.len() > MAX_ENV_VALUE_BYTES
-            || !is_valid_posix_env_key(k)
-            || v.chars().any(char::is_control)
-        {
-            return Err(BridgeError::InvalidEnv(k.clone()));
-        }
-        let upper = k.to_ascii_uppercase();
-        if FORBIDDEN_ENV_PREFIXES
-            .iter()
-            .any(|prefix| upper.starts_with(prefix))
-            || FORBIDDEN_ENV_KEYS.contains(&upper.as_str())
-        {
-            return Err(BridgeError::InvalidEnv(k.clone()));
-        }
-    }
-    Ok(())
-}
-
-fn validate_mount(mount: &ExternalMount, is_microvm: bool) -> Result<PrivateMount, BridgeError> {
-    let err = || BridgeError::InvalidMount(format!("{}:{}", mount.source, mount.destination));
-    if !is_canonical_nonroot_abs_path(&mount.source)
-        || !is_canonical_nonroot_abs_path(&mount.destination)
-        || mount.source.contains(':')
-        || mount.source.contains(',')
-        || mount.destination.contains(':')
-        || mount.destination.contains(',')
-    {
-        return Err(err());
-    }
-    if PROHIBITED_MOUNT_SOURCE_PREFIXES
-        .iter()
-        .any(|prefix| path_matches_prefix(&mount.source, prefix))
-        || !ALLOWED_MOUNT_SOURCE_PREFIXES
-            .iter()
-            .any(|prefix| mount.source.starts_with(prefix))
-    {
-        return Err(err());
-    }
-    if READ_ONLY_MOUNT_SOURCE_PREFIXES
-        .iter()
-        .any(|prefix| mount.source.starts_with(prefix))
-        && !mount.read_only
-    {
-        return Err(err());
-    }
-    if PROHIBITED_MOUNT_DEST_PREFIXES
-        .iter()
-        .any(|prefix| path_matches_prefix(&mount.destination, prefix))
-    {
-        return Err(err());
-    }
-    if mount.virtio_fs_dax && (!mount.read_only || !is_microvm) {
-        return Err(err());
-    }
-    Ok(PrivateMount {
-        source: mount.source.clone(),
-        destination: mount.destination.clone(),
-        read_only: mount.read_only,
-        virtio_fs_dax: mount.virtio_fs_dax,
-    })
+    validate_workload_env(env.iter().map(|(k, v)| (k.as_str(), v.as_str()))).map_err(
+        |err| match err {
+            ValidationError::InvalidEnv(msg) => BridgeError::InvalidEnv(msg),
+            other => BridgeError::InvalidEnv(other.to_string()),
+        },
+    )
 }
 
 impl OrchestratorBridge for DefaultCriTranslator {
@@ -1058,13 +878,14 @@ impl OrchestratorBridge for DefaultCriTranslator {
             None => None,
         };
 
-        let verified_proof = if req.runtime.trusted_workload {
+        let (verified_proof, trust_attestation) = if req.runtime.trusted_workload {
             let Some(verifier) = &self.trust_verifier else {
                 return Err(BridgeError::Mapper(MapperError::UnverifiedTrustedWorkload));
             };
-            Some(verifier.verify(req)?)
+            let (proof, env_json) = verifier.verify_and_extract(req)?;
+            (Some(proof), env_json)
         } else {
-            None
+            (None, Vec::new())
         };
 
         let mapped = TierMapper::map_verified(&req.runtime, verified_proof.as_ref())?;
@@ -1073,23 +894,20 @@ impl OrchestratorBridge for DefaultCriTranslator {
             CotisTier::MicrovmEphemeral | CotisTier::MicrovmStateful
         );
 
-        if req.mounts.len() > MAX_MOUNTS {
-            return Err(BridgeError::InvalidMount(
-                "mount count exceeds maximum".to_owned(),
-            ));
-        }
-        let mut seen_dests = HashSet::with_capacity(req.mounts.len());
-        let mut mounts = Vec::with_capacity(req.mounts.len());
-        for mount in &req.mounts {
-            let validated = validate_mount(mount, is_microvm)?;
-            if !seen_dests.insert(mount.destination.as_str()) {
-                return Err(BridgeError::InvalidMount(format!(
-                    "duplicate destination '{}'",
-                    mount.destination
-                )));
-            }
-            mounts.push(validated);
-        }
+        let mounts: Vec<PrivateMount> = req
+            .mounts
+            .iter()
+            .map(|mount| PrivateMount {
+                source: mount.source.clone(),
+                destination: mount.destination.clone(),
+                read_only: mount.read_only,
+                virtio_fs_dax: mount.virtio_fs_dax,
+            })
+            .collect();
+        validate_private_mounts(&mounts, is_microvm).map_err(|err| match err {
+            ValidationError::InvalidMount(msg) => BridgeError::InvalidMount(msg),
+            other => BridgeError::InvalidMount(other.to_string()),
+        })?;
 
         Ok(AllocateCotisRequest {
             spec: Some(CotisSpec {
@@ -1110,7 +928,7 @@ impl OrchestratorBridge for DefaultCriTranslator {
                 requires_io_uring: req.runtime.requires_io_uring,
                 disk_cache_mode: mapped.disk_cache_mode as i32,
                 workload_spiffe_id,
-                trust_attestation: Vec::new(),
+                trust_attestation,
             }),
         })
     }
@@ -1119,6 +937,8 @@ impl OrchestratorBridge for DefaultCriTranslator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quatiara::v0::DiskCacheMode;
+    use quatiara::validation::MAX_ENV_ENTRIES;
 
     const PINNED_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -1280,6 +1100,12 @@ mod tests {
             .spec
             .unwrap();
         assert!(vm_spec.trusted_workload);
+        assert_eq!(
+            vm_spec.trust_attestation,
+            STANDARD
+                .decode(vm_claim.trust_attestation_b64.as_ref().unwrap())
+                .unwrap()
+        );
 
         // Mutable image tag without @sha256:<64-hex> fails closed on both sign and verify.
         let mut mutable_req = req.clone();
@@ -1308,16 +1134,74 @@ mod tests {
             ));
         }
 
-        // Valid envelopes from both kid-1 and rotated kid-2 pass.
-        req.trust_attestation_b64 = Some(signer.sign(&req).unwrap());
+        // Valid envelopes from both kid-1 and rotated kid-2 pass and are forwarded intact.
+        let req_env_b64 = signer.sign(&req).unwrap();
+        req.trust_attestation_b64 = Some(req_env_b64.clone());
         let ok = verified_translator.translate_allocate(&req).unwrap();
         let spec = ok.spec.unwrap();
         assert_eq!(spec.tier, CotisTier::Oci as i32);
         assert!(spec.trusted_workload);
+        let expected_env_bytes = STANDARD.decode(&req_env_b64).unwrap();
+        assert_eq!(spec.trust_attestation, expected_env_bytes);
+
+        // Forwarded JSON envelope verifies directly against CotisSpec bytes (ocad contract).
+        let forwarded: TrustAttestationEnvelope =
+            serde_json::from_slice(&spec.trust_attestation).unwrap();
+        let spec_payload = canonical_cotis_spec_trust_payload(
+            &spec,
+            &forwarded.kid,
+            &forwarded.scope,
+            forwarded.issued_unix_ms,
+            forwarded.expires_unix_ms,
+            &forwarded.nonce,
+        )
+        .unwrap();
+        let forwarded_sig = STANDARD.decode(forwarded.signature_b64.trim()).unwrap();
+        let pub_bytes = signer.public_key_bytes().unwrap();
+        assert!(
+            UnparsedPublicKey::new(&ED25519, &pub_bytes)
+                .verify(&spec_payload, &forwarded_sig)
+                .is_ok()
+        );
+
+        // Untrusted workloads never forward stray trust_attestation_b64 bytes.
+        let mut untrusted_with_env = sample_microvm_request();
+        untrusted_with_env.trust_attestation_b64 = Some(req_env_b64);
+        let untrusted_spec = verified_translator
+            .translate_allocate(&untrusted_with_env)
+            .unwrap()
+            .spec
+            .unwrap();
+        assert!(!untrusted_spec.trusted_workload);
+        assert!(untrusted_spec.trust_attestation.is_empty());
+
+        // Missing limits fail closed when computing CotisSpec canonical payload.
+        let mut spec_no_limits = spec.clone();
+        spec_no_limits.limits = None;
+        assert!(matches!(
+            canonical_cotis_spec_trust_payload(
+                &spec_no_limits,
+                &forwarded.kid,
+                &forwarded.scope,
+                forwarded.issued_unix_ms,
+                forwarded.expires_unix_ms,
+                &forwarded.nonce,
+            ),
+            Err(BridgeError::InvalidTrustAttestation(_))
+        ));
 
         let mut rotated = req.clone();
-        rotated.trust_attestation_b64 = Some(signer_k2.sign(&rotated).unwrap());
-        assert!(verified_translator.translate_allocate(&rotated).is_ok());
+        let rotated_b64 = signer_k2.sign(&rotated).unwrap();
+        rotated.trust_attestation_b64 = Some(rotated_b64.clone());
+        let rotated_spec = verified_translator
+            .translate_allocate(&rotated)
+            .unwrap()
+            .spec
+            .unwrap();
+        assert_eq!(
+            rotated_spec.trust_attestation,
+            STANDARD.decode(&rotated_b64).unwrap()
+        );
 
         // Tampering with image_ref, command, env, mounts, or limits invalidates the signature.
         let mut t_img = req.clone();
