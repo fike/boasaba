@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
+### Added
+
+- **Pinned `quatiara 0.2.0` & Shared Validation Parity (`#21`, `#26`, `#30`)**: Pinned `fike/quatiara` by git `rev` (`292d5ce`) for standalone CI/Sumex builds and adopted shared `quatiara::validation` helpers across `TierMapper`, `DefaultCriTranslator`, and `BoasabaClient`.
+- **Ed25519 `trust_attestation` Verification & Forwarding (`#17`, `#30`)**: Added strict verification and forwarding of `CotisSpec.trust_attestation` payloads alongside canonical domain parity (`TRUST_ATTESTATION_DOMAIN_V2`) with `ibitus-os/crates/ocad`.
+- **Sumex CI Cutover & Offline Release Packaging (`#19`, `#22`, `#23`, `#24`, `#31`)**: Promoted `.sumex/pipeline.ts` to primary CI (retiring redundant GitHub Actions `ci.yml`), added offline release packaging/SARIF/Scorecard scripts, tracked `fuzz/Cargo.lock` with fuzz `cargo-deny` and structured fuzzing, ported `scripts/sync-agents.sh` fixes, and refreshed `v0.2.0` docs.
+
+### Fixed
+
+- **`BoasabaClient` & CRI Boundary Hardening (`#17`, `#18`)**: Hardened rollback handling, stop/remove ID validation, SPIFFE trust-domain pinning, and CRI mount/command/env denylists.
+- **Release Signing Order (`#19`)**: Signed `SHA256SUMS.txt` with Sigstore Cosign before uploading release assets; verified `93.43%` workspace line coverage and `0` Uirapia findings.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added
