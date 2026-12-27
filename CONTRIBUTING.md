@@ -16,7 +16,7 @@ Boasaba follows an **Issue-First**, **Test-Driven Development (TDD)** workflow.
 ./scripts/verify.sh --strict
 
 # Pre-release parity gate (adds >=80% coverage, workflow SHA/injection audit, DCO history, links, SARIF/SBOM):
-./scripts/release-check.sh --tag v0.1.0
+./scripts/release-check.sh --tag v0.2.0
 
 # Deep scheduled mutation check:
 cargo mutants --in-place --no-shuffle --timeout 30
