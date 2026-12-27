@@ -12,7 +12,7 @@
 
 In strict compliance with [`ADR-0001`](../quatiara/docs/adr/ADR-0001-hybrid-four-repo-topology.md), `boasaba` imports **only** [`quatiara`](../quatiara) (`serde`, `thiserror`) and never links or depends on [`ibitus-os`](../ibitus-os) internals. IbitusOS nodes remain sovereign over local resources without learning cluster-scheduler schemas.
 
-> **Current Implementation Scope:** `boasaba` provides the stateless fail-closed `TierMapper`, `DefaultCriTranslator` (`AllocateCotisRequest` builder with Ed25519 `trust_attestation` verification/forwarding and shared `quatiara::validation` parity), LibFuzzer target, and the live **TLS 1.3 mTLS** `BoasabaClient` (`src/client.rs`, `92.98%` workspace line coverage) speaking `quatiara.v0.CotisService` to `oquenad`/`ocad`. Tier 2 Firecracker/Cloud Hypervisor VMMs and WASI 0.3 execution inside `ocad` remain scheduled for Phases 2–3.
+> **Current Implementation Scope:** `boasaba` provides the stateless fail-closed `TierMapper`, `DefaultCriTranslator` (`AllocateCotisRequest` builder with Ed25519 `trust_attestation` verification/forwarding and shared `quatiara::validation` parity), LibFuzzer target, and the live **TLS 1.3 mTLS** `BoasabaClient` (`src/client.rs`, `93.43%` workspace line coverage) speaking `quatiara.v0.CotisService` to `oquenad`/`ocad`. Tier 2 Firecracker/Cloud Hypervisor VMMs and WASI 0.3 execution inside `ocad` remain scheduled for Phases 2–3.
 
 ---
 
@@ -34,7 +34,7 @@ Additionally, `DefaultCriTranslator::translate_allocate` enables `virtio_fs_dax`
 
 ## Verification & Quality Gates
 
-- **Statement coverage:** `92.98%` lines across `tier_mapper.rs`, `cri.rs`, and `client.rs` (`cargo-llvm-cov`)
+- **Statement coverage:** `93.43%` lines across `tier_mapper.rs`, `cri.rs`, and `client.rs` (`cargo-llvm-cov`)
 - **Mutation testing:** scheduled via `cargo mutants --in-place --no-shuffle --timeout 30` (run against the full crate to track surviving boundary mutants)
 - **AppSec scan:** `0` findings (`uirapia scan .`)
 
