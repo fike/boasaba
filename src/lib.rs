@@ -18,9 +18,9 @@ pub use cri::{
     BridgeError, DEFAULT_ATTESTATION_KEY_ID, DEFAULT_ATTESTATION_SCOPE, DEFAULT_ATTESTATION_TTL_MS,
     DEFAULT_MAX_ATTESTATION_TTL_MS, DEFAULT_MAX_CLOCK_SKEW_MS, DefaultCriTranslator, ExternalMount,
     ExternalSandboxRequest, OrchestratorBridge, READ_ONLY_MOUNT_SOURCE_PREFIXES,
-    RESERVED_COTIS_NAMES, SYSTEM_COTIS_NAMES, TRUST_ATTESTATION_ENVELOPE_VERSION,
-    TrustAttestationEnvelope, TrustAttestationSigner, TrustedWorkloadVerifier,
-    is_digest_pinned_image_ref,
+    RESERVED_COTIS_NAMES, SYSTEM_COTIS_NAMES, TRUST_ATTESTATION_DOMAIN_V2,
+    TRUST_ATTESTATION_ENVELOPE_VERSION, TrustAttestationEnvelope, TrustAttestationSigner,
+    TrustedWorkloadVerifier, canonical_cotis_spec_trust_payload, is_digest_pinned_image_ref,
 };
 pub use quatiara::v0::AllocateCotisRequest;
 pub use tier_mapper::{

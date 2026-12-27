@@ -474,7 +474,31 @@ async fn boasaba_client_drives_signed_lifecycle_spiffe_pinning_uds_and_rollback(
     let started = client.run_pod_sandbox(&sandbox).await.unwrap();
     assert_eq!(started.state, CotisState::Running as i32);
     assert_eq!(started.pid, 777);
-    assert!(started.spec.unwrap().trusted_workload);
+    let started_spec = started.spec.unwrap();
+    assert!(started_spec.trusted_workload);
+    assert!(!started_spec.trust_attestation.is_empty());
+    let envelope: boasaba::TrustAttestationEnvelope =
+        serde_json::from_slice(&started_spec.trust_attestation).unwrap();
+    let payload = boasaba::canonical_cotis_spec_trust_payload(
+        &started_spec,
+        &envelope.kid,
+        &envelope.scope,
+        envelope.issued_unix_ms,
+        envelope.expires_unix_ms,
+        &envelope.nonce,
+    )
+    .unwrap();
+    let sig = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        envelope.signature_b64.trim(),
+    )
+    .unwrap();
+    let pk = signer.public_key_bytes().unwrap();
+    assert!(
+        aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, &pk)
+            .verify(&payload, &sig)
+            .is_ok()
+    );
 
     let listed = client.list_pod_sandboxes().await.unwrap();
     assert_eq!(listed.len(), 1);
