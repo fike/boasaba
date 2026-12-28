@@ -14,7 +14,9 @@
 
 In strict compliance with [`ADR-0001`](https://github.com/fike/quatiara/blob/main/docs/adr/ADR-0001-hybrid-four-repo-topology.md), `boasaba` depends on [`quatiara`](https://github.com/fike/quatiara) (the shared contracts and Cedar policy library, pinned at `v0.2.0`) alongside standard Rust transport/crypto libraries (`aws-lc-rs`, `rustls`, `tonic`, `serde`, `serde_json`, `thiserror`, `base64`)—and **never** imports or links [`ibitus-os`](https://github.com/fike/ibitus-os) internals. IbitusOS nodes remain sovereign over local resources without learning cluster-scheduler schemas.
 
-> **Current Implementation Scope (`v0.2.0`):** `boasaba` is a **Rust library crate** (no standalone daemon binary). It provides the stateless fail-closed `TierMapper`, `DefaultCriTranslator` (implementing the `OrchestratorBridge` trait with Ed25519 `trust_attestation` verification and shared `quatiara::validation` parity), LibFuzzer target, and the live **TLS 1.3 mTLS** `BoasabaClient` (`src/client.rs`, `93.43%` line coverage, `181/221` mutants caught) speaking `ibitus.v0.CotisService` (`quatiara::v0`) to `oquenad`/`ocad`. Tier 2 MicroVMs and Tier 3 WASI 0.3 execution inside `ocad` remain scheduled for Phase 3.
+> **Current Implementation Scope (`v0.2.0`):** `boasaba` is a **Rust library crate** (no daemon binary) speaking `ibitus.v0.CotisService` (`quatiara::v0`) over PQ-TLS 1.3 mTLS (`93.43%` line coverage, `181/221` mutants caught):
+> - **Included:** Fail-closed `TierMapper`, `DefaultCriTranslator` (`OrchestratorBridge` trait, Ed25519 `trust_attestation`, `quatiara::validation` parity), LibFuzzer target, and `BoasabaClient` (`src/client.rs`).
+> - **Planned (Phase 3):** Tier 2 MicroVMs and Tier 3 WASI 0.3 execution inside `ocad`.
 
 ### `boasaba` vs. `ibctl` — When to Choose Which
 
