@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-**Boasaba** translates untrusted external orchestrator manifests (Kubernetes RuntimeClass / CRI requests, Nomad task specs) into `quatiara.v0.CotisSpec` allocations. Flaws in runtime-tier mapping or durability guards could weaken isolation guarantees and are treated as **P0 priorities**.
+**Boasaba** translates untrusted external orchestrator manifests (Kubernetes RuntimeClass / CRI requests, Nomad task specs) into Protobuf `ibitus.v0.CotisSpec` (Rust `quatiara::v0::CotisSpec`) allocations. Flaws in runtime-tier mapping or durability guards could weaken isolation guarantees and are treated as **P0 priorities**.
 
 ## Supported Versions
 

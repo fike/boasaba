@@ -11,7 +11,7 @@ license: Apache-2.0
 ## Steps
 
 1. **Pre-Publish OpenSSF & Isolation Audit:**
-   - Confirm `Cargo.toml` depends ONLY on `quatiara` (`serde`, `thiserror`) and never `ibitus-os` crates.
+   - Confirm `Cargo.toml` depends ONLY on `quatiara` plus standard Rust crypto/transport/serde crates (`aws-lc-rs`, `rustls`, `tonic`, `serde`, `serde_json`, `thiserror`, `base64`) and never `ibitus-os` crates.
    - Verify `LICENSE`, `NOTICE`, `SECURITY.md`, `GOVERNANCE.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `.github/CODEOWNERS`, `deny.toml`, `uirapia.toml`, `.uirapia-baseline.json` (OpenVEX v0.2.0), anti-panic lints, and DCO `Signed-off-by` trailers via the unified pre-PR gate:
      ```bash
      ./scripts/verify.sh --strict
