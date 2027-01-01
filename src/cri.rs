@@ -1717,12 +1717,12 @@ mod tests {
         let now = 1_700_000_000_000u64;
         let mut req = sample_microvm_request();
         req.runtime.trusted_workload = true;
-        let n1 = "0123456789abcdef0123456789abcdef";
-        let n2 = "fedcba9876543210fedcba9876543210";
-        let n3 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let n1 = generate_nonce_hex().unwrap();
+        let n2 = generate_nonce_hex().unwrap();
+        let n3 = generate_nonce_hex().unwrap();
 
         // Replay rejected before expiry; accepted again after expiry prune.
-        let env1 = signer.sign_envelope_at(&req, now, 60_000, n1).unwrap();
+        let env1 = signer.sign_envelope_at(&req, now, 60_000, &n1).unwrap();
         // Inject pretty whitespace to confirm canonical re-serialization strips non-canonical bytes.
         let pretty_env1 = serde_json::to_string_pretty(&env1).unwrap();
         req.trust_attestation_b64 = Some(STANDARD.encode(pretty_env1.as_bytes()));
@@ -1735,16 +1735,16 @@ mod tests {
         ));
 
         // Cache saturation fails closed at max_seen_nonces = 2.
-        req.trust_attestation_b64 = Some(signer.sign_at(&req, now, 60_000, n2).unwrap());
+        req.trust_attestation_b64 = Some(signer.sign_at(&req, now, 60_000, &n2).unwrap());
         assert!(verifier.verify_and_extract_at(&req, now).is_ok());
-        req.trust_attestation_b64 = Some(signer.sign_at(&req, now, 60_000, n3).unwrap());
+        req.trust_attestation_b64 = Some(signer.sign_at(&req, now, 60_000, &n3).unwrap());
         assert!(matches!(
             verifier.verify_and_extract_at(&req, now),
             Err(BridgeError::InvalidTrustAttestation(ref msg)) if msg.contains("saturated")
         ));
 
         // Once expired (now + 60_000), old nonces are pruned and n3 succeeds.
-        req.trust_attestation_b64 = Some(signer.sign_at(&req, now + 60_000, 60_000, n3).unwrap());
+        req.trust_attestation_b64 = Some(signer.sign_at(&req, now + 60_000, 60_000, &n3).unwrap());
         assert!(verifier.verify_and_extract_at(&req, now + 60_000).is_ok());
 
         // Unknown JSON field rejected by #[serde(deny_unknown_fields)].
@@ -1893,16 +1893,15 @@ mod tests {
 
         // Exact TTL boundary (60_000 ok, 60_001 err).
         let mut ttl_ok = req.clone();
-        ttl_ok.trust_attestation_b64 = Some(
-            signer
-                .sign_at(&ttl_ok, now, 60_000, "11111111111111111111111111111111")
-                .unwrap(),
-        );
+        let nonce_ttl_ok = generate_nonce_hex().unwrap();
+        ttl_ok.trust_attestation_b64 =
+            Some(signer.sign_at(&ttl_ok, now, 60_000, &nonce_ttl_ok).unwrap());
         assert!(verifier.verify_and_extract_at(&ttl_ok, now).is_ok());
         let mut ttl_over = req.clone();
+        let nonce_ttl_over = generate_nonce_hex().unwrap();
         ttl_over.trust_attestation_b64 = Some(
             signer
-                .sign_at(&ttl_over, now, 60_001, "22222222222222222222222222222222")
+                .sign_at(&ttl_over, now, 60_001, &nonce_ttl_over)
                 .unwrap(),
         );
         assert!(matches!(
@@ -1913,26 +1912,18 @@ mod tests {
 
         // Exact forward clock skew boundary (now + 5_000 ok, now + 5_001 err).
         let mut skew_ok = req.clone();
+        let nonce_skew_ok = generate_nonce_hex().unwrap();
         skew_ok.trust_attestation_b64 = Some(
             signer
-                .sign_at(
-                    &skew_ok,
-                    now + 5_000,
-                    60_000,
-                    "33333333333333333333333333333333",
-                )
+                .sign_at(&skew_ok, now + 5_000, 60_000, &nonce_skew_ok)
                 .unwrap(),
         );
         assert!(verifier.verify_and_extract_at(&skew_ok, now).is_ok());
         let mut skew_over = req.clone();
+        let nonce_skew_over = generate_nonce_hex().unwrap();
         skew_over.trust_attestation_b64 = Some(
             signer
-                .sign_at(
-                    &skew_over,
-                    now + 5_001,
-                    60_000,
-                    "44444444444444444444444444444444",
-                )
+                .sign_at(&skew_over, now + 5_001, 60_000, &nonce_skew_over)
                 .unwrap(),
         );
         assert!(matches!(
@@ -1942,8 +1933,9 @@ mod tests {
         ));
 
         // Exact signature base64 length boundary (128 ok past length check, 129 & 130 err).
+        let nonce_sig = generate_nonce_hex().unwrap();
         let base_env = signer
-            .sign_envelope_at(&req, now, 60_000, "55555555555555555555555555555555")
+            .sign_envelope_at(&req, now, 60_000, &nonce_sig)
             .unwrap();
         let mut sig_128 = base_env.clone();
         sig_128.signature_b64 = "A".repeat(128);
