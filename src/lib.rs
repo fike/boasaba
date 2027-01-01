@@ -8,6 +8,7 @@
 
 pub mod client;
 pub mod cri;
+pub mod cri_v1;
 pub mod tier_mapper;
 
 pub use client::{

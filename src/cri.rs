@@ -307,6 +307,7 @@ pub fn canonical_trust_payload(
             destination: m.destination.clone(),
             read_only: m.read_only,
             virtio_fs_dax: m.virtio_fs_dax,
+            propagation: 0,
         })
         .collect();
     let spec = CotisSpec {
@@ -328,6 +329,7 @@ pub fn canonical_trust_payload(
         disk_cache_mode: mapped.disk_cache_mode as i32,
         workload_spiffe_id,
         trust_attestation: Vec::new(),
+        parent_cotis_id: String::new(),
     };
     canonical_cotis_spec_trust_payload(&spec, kid, scope, issued_unix_ms, expires_unix_ms, nonce)
 }
@@ -962,6 +964,7 @@ impl OrchestratorBridge for DefaultCriTranslator {
                 destination: mount.destination.clone(),
                 read_only: mount.read_only,
                 virtio_fs_dax: mount.virtio_fs_dax,
+                propagation: 0,
             })
             .collect();
         validate_private_mounts(&mounts, is_microvm).map_err(|err| match err {
@@ -989,6 +992,7 @@ impl OrchestratorBridge for DefaultCriTranslator {
                 disk_cache_mode: mapped.disk_cache_mode as i32,
                 workload_spiffe_id,
                 trust_attestation,
+                parent_cotis_id: String::new(),
             }),
         })
     }
