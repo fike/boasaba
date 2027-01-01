@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Verifies `boasaba v0.3.0` / `boasaba-cri` protocol skew handling against a `v0.2.0` `oquenad` node (`#37`).
 
 use std::collections::HashMap;

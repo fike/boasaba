@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Full CRI v1 (`runtime.v1.RuntimeService` & `ImageService`) conformance tests over UDS (`#4`).
 
 use std::collections::HashMap;
