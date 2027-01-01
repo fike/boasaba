@@ -81,14 +81,13 @@ export default definePipeline({
     }),
     step("test-unit", {
       depends_on: ["check"],
-      command: ["./scripts/run-tests.sh"],
+      command: ["cargo", "test", "--workspace", "--locked"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
         "src/**/*.rs",
         "tests/**/*.rs",
         "fuzz/corpus/fuzz_tier_mapper_and_cri/seed_*",
-        "scripts/run-tests.sh",
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
       flakiness: { retry_on_fail: true, max_retries: 1 },
@@ -109,13 +108,11 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
     }),
     step("deny-check", {
-      depends_on: ["check"],
       command: ["cargo", "deny", "check"],
       inputs: ["Cargo.toml", "Cargo.lock", "deny.toml"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
     }),
     step("deny-check-fuzz", {
-      depends_on: ["fuzz-clippy"],
       command: ["cargo", "deny", "--manifest-path", "fuzz/Cargo.toml", "check"],
       inputs: ["fuzz/Cargo.toml", "fuzz/Cargo.lock", "fuzz/deny.toml", "deny.toml"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
