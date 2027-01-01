@@ -11,16 +11,18 @@ pub mod cri;
 pub mod tier_mapper;
 
 pub use client::{
-    BoasabaClient, BoasabaClientError, BoasabaEndpoint, MtlsClientMaterials, TransportError,
-    TransportTimeouts, build_mtls_client_config, expected_oquenad_spiffe,
+    BoasabaClient, BoasabaClientError, BoasabaEndpoint, ClientTlsOptions, MtlsClientMaterials,
+    ReloadableClientCertResolver, ServerVerificationMode, TransportError, TransportTimeouts,
+    build_mtls_client_config, build_mtls_client_config_with_options, expected_oquenad_spiffe,
 };
 pub use cri::{
     BridgeError, DEFAULT_ATTESTATION_KEY_ID, DEFAULT_ATTESTATION_SCOPE, DEFAULT_ATTESTATION_TTL_MS,
-    DEFAULT_MAX_ATTESTATION_TTL_MS, DEFAULT_MAX_CLOCK_SKEW_MS, DefaultCriTranslator, ExternalMount,
-    ExternalSandboxRequest, OrchestratorBridge, READ_ONLY_MOUNT_SOURCE_PREFIXES,
-    RESERVED_COTIS_NAMES, SYSTEM_COTIS_NAMES, TRUST_ATTESTATION_DOMAIN_V2,
-    TRUST_ATTESTATION_ENVELOPE_VERSION, TrustAttestationEnvelope, TrustAttestationSigner,
-    TrustedWorkloadVerifier, canonical_cotis_spec_trust_payload, is_digest_pinned_image_ref,
+    DEFAULT_MAX_ATTESTATION_TTL_MS, DEFAULT_MAX_CLOCK_SKEW_MS, DEFAULT_MAX_SEEN_NONCES,
+    DefaultCriTranslator, ExternalMount, ExternalSandboxRequest, MAX_IMAGE_REF_BYTES,
+    OrchestratorBridge, READ_ONLY_MOUNT_SOURCE_PREFIXES, RESERVED_COTIS_NAMES, SYSTEM_COTIS_NAMES,
+    TRUST_ATTESTATION_DOMAIN_V2, TRUST_ATTESTATION_ENVELOPE_VERSION, TrustAttestationEnvelope,
+    TrustAttestationSigner, TrustedWorkloadVerifier, canonical_cotis_spec_trust_payload,
+    is_digest_pinned_image_ref,
 };
 pub use quatiara::v0::AllocateCotisRequest;
 pub use tier_mapper::{

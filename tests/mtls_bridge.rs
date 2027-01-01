@@ -459,8 +459,16 @@ async fn boasaba_client_drives_signed_lifecycle_spiffe_pinning_uds_and_rollback(
     assert_eq!(svc.alloc_calls.load(Ordering::SeqCst), 0);
 
     // Tampered signed payload fails fail-closed BEFORE touching server.
+    let mut tampered_id = signed_oci_sandbox(&signer, "cri-tampered");
+    tampered_id.sandbox_id = "cri-tampered-2".to_owned();
+    assert!(matches!(
+        client.run_pod_sandbox(&tampered_id).await,
+        Err(BoasabaClientError::Translation(
+            BridgeError::InvalidSpiffePath(_)
+        ))
+    ));
     let mut tampered = signed_oci_sandbox(&signer, "cri-tampered");
-    tampered.sandbox_id = "cri-tampered-2".to_owned();
+    tampered.command.push("--tampered".to_owned());
     assert!(matches!(
         client.run_pod_sandbox(&tampered).await,
         Err(BoasabaClientError::Translation(
@@ -514,16 +522,30 @@ async fn boasaba_client_drives_signed_lifecycle_spiffe_pinning_uds_and_rollback(
     svc.rollback_seq.lock().unwrap().clear();
     svc.fail_start.store(true, Ordering::SeqCst);
     assert!(matches!(
-        client.run_pod_sandbox(&sandbox).await,
+        client
+            .run_pod_sandbox(&signed_oci_sandbox(&signer, "cri-pod-01"))
+            .await,
         Err(BoasabaClientError::Rpc(_))
     ));
     assert_eq!(*svc.rollback_seq.lock().unwrap(), vec!["stop", "free"]);
     assert!(client.list_pod_sandboxes().await.unwrap().is_empty());
 
+    // Replaying an already-accepted signed envelope fails closed BEFORE touching the server.
+    let alloc_before_replay = svc.alloc_calls.load(Ordering::SeqCst);
+    assert!(matches!(
+        client.run_pod_sandbox(&sandbox).await,
+        Err(BoasabaClientError::Translation(
+            BridgeError::InvalidTrustAttestation(ref msg)
+        )) if msg.contains("replay")
+    ));
+    assert_eq!(svc.alloc_calls.load(Ordering::SeqCst), alloc_before_replay);
+
     // When FreeCotis reports removed=false -> returns explicit RollbackFailed error.
     svc.force_removed_false.store(true, Ordering::SeqCst);
     assert!(matches!(
-        client.run_pod_sandbox(&sandbox).await,
+        client
+            .run_pod_sandbox(&signed_oci_sandbox(&signer, "cri-pod-01"))
+            .await,
         Err(BoasabaClientError::RollbackFailed { .. })
     ));
     svc.force_removed_false.store(false, Ordering::SeqCst);
@@ -531,7 +553,9 @@ async fn boasaba_client_drives_signed_lifecycle_spiffe_pinning_uds_and_rollback(
     // When compensation also fails -> returns explicit RollbackFailed error.
     svc.fail_free.store(true, Ordering::SeqCst);
     assert!(matches!(
-        client.run_pod_sandbox(&sandbox).await,
+        client
+            .run_pod_sandbox(&signed_oci_sandbox(&signer, "cri-pod-01"))
+            .await,
         Err(BoasabaClientError::RollbackFailed { .. })
     ));
     svc.fail_free.store(false, Ordering::SeqCst);
@@ -540,7 +564,9 @@ async fn boasaba_client_drives_signed_lifecycle_spiffe_pinning_uds_and_rollback(
     // Omitted cotis record on StartCotis / StopCotis returns explicit MissingRecord error.
     svc.omit_start_cotis.store(true, Ordering::SeqCst);
     assert!(matches!(
-        client.run_pod_sandbox(&sandbox).await,
+        client
+            .run_pod_sandbox(&signed_oci_sandbox(&signer, "cri-pod-01"))
+            .await,
         Err(BoasabaClientError::MissingRecord { rpc: "StartCotis" })
     ));
     svc.omit_start_cotis.store(false, Ordering::SeqCst);
@@ -550,6 +576,16 @@ async fn boasaba_client_drives_signed_lifecycle_spiffe_pinning_uds_and_rollback(
         Err(BoasabaClientError::MissingRecord { rpc: "StopCotis" })
     ));
     svc.omit_stop_cotis.store(false, Ordering::SeqCst);
+
+    // Invalid grace_seconds rejected locally before sending StopCotis.
+    let stop_before_bad_grace = svc.stop_calls.load(Ordering::SeqCst);
+    assert!(matches!(
+        client.stop_pod_sandbox("app-1", 301).await,
+        Err(BoasabaClientError::Translation(
+            BridgeError::InvalidGraceSeconds(301)
+        ))
+    ));
+    assert_eq!(svc.stop_calls.load(Ordering::SeqCst), stop_before_bad_grace);
 
     // 3. SPIFFE SAN pinning blocks impostor service cert & wrong trust domain.
     let (impostor_addr, _h2) = spawn_tcp_mock(pki.impostor_tls, MockCotisServer::default()).await;
@@ -605,4 +641,96 @@ async fn boasaba_client_drives_signed_lifecycle_spiffe_pinning_uds_and_rollback(
         .await
         .unwrap();
     assert_eq!(uds_started.state, CotisState::Running as i32);
+}
+
+#[tokio::test]
+async fn spiffe_only_mode_accepts_pure_uri_san_spire_svid() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "spire-ca");
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::from_params(&ca_params, &ca_key);
+    let ca_pem = ca_cert.pem().into_bytes();
+
+    // Pure SPIRE server cert with URI SAN only (no DNS/IP SANs).
+    let mut srv_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    srv_params
+        .extended_key_usages
+        .push(ExtendedKeyUsagePurpose::ServerAuth);
+    srv_params.subject_alt_names.push(SanType::URI(
+        "spiffe://ibitus.internal/system/oquenad"
+            .try_into()
+            .unwrap(),
+    ));
+    let srv_key = KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
+
+    let mut cli_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    cli_params
+        .extended_key_usages
+        .push(ExtendedKeyUsagePurpose::ClientAuth);
+    cli_params.subject_alt_names.push(SanType::URI(
+        "spiffe://ibitus.internal/role/operator/cri"
+            .try_into()
+            .unwrap(),
+    ));
+    let cli_key = KeyPair::generate().unwrap();
+    let cli_cert = cli_params.signed_by(&cli_key, &issuer).unwrap();
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    for der in CertificateDer::pem_slice_iter(&ca_pem) {
+        roots.add(der.unwrap()).unwrap();
+    }
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .unwrap();
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            CertificateDer::pem_slice_iter(srv_cert.pem().as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            PrivateKeyDer::from_pem_slice(srv_key.serialize_pem().as_bytes()).unwrap(),
+        )
+        .unwrap();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+
+    let (addr, handle) = spawn_tcp_mock(Arc::new(cfg), MockCotisServer::default()).await;
+    let ep = BoasabaEndpoint::parse(&format!("https://{addr}")).unwrap();
+    let mats = MtlsClientMaterials::new(
+        ca_pem,
+        cli_cert.pem().into_bytes(),
+        cli_key.serialize_pem().into_bytes(),
+    );
+
+    let strict_tls = build_mtls_client_config(&mats, "ibitus.internal").unwrap();
+    assert!(
+        BoasabaClient::connect(&ep, strict_tls, None, TransportTimeouts::default())
+            .await
+            .is_err(),
+        "WebPkiAndSpiffe must reject pure URI-SAN SVID without DNS/IP SAN"
+    );
+
+    let spiffe_only_tls = boasaba::build_mtls_client_config_with_options(
+        &mats,
+        "ibitus.internal",
+        boasaba::ClientTlsOptions {
+            require_pq: true,
+            server_verification: boasaba::ServerVerificationMode::SpiffeOnly,
+        },
+    )
+    .unwrap();
+    let client = BoasabaClient::connect(&ep, spiffe_only_tls, None, TransportTimeouts::default())
+        .await
+        .expect("SpiffeOnly must accept pure URI-SAN SPIRE SVID");
+    assert!(client.list_pod_sandboxes().await.unwrap().is_empty());
+    handle.abort();
 }

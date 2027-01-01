@@ -98,7 +98,7 @@ export default definePipeline({
     }),
     step("deny-check-fuzz", {
       command: ["cargo", "deny", "--manifest-path", "fuzz/Cargo.toml", "check"],
-      inputs: ["fuzz/Cargo.toml", "fuzz/Cargo.lock", "deny.toml"],
+      inputs: ["fuzz/Cargo.toml", "fuzz/Cargo.lock", "fuzz/deny.toml", "deny.toml"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
     }),
     step("sast-uirapia", {

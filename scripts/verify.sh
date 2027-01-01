@@ -15,7 +15,7 @@ Usage: $(basename "$0") [--strict] [--skip-uirapia] [-h|--help]
 
 Runs unified local verification checks modeled on CI/Sumex gates.
   --strict        Require optional tools (shellcheck, cargo-deny, mdbook, uirapia) to be installed.
-  --skip-uirapia  Skip Step 5 (used when CI runs Uirapia in a dedicated job with full git history).
+  --skip-uirapia  Skip the Uirapia AppSec scan and Uirapia dry-run helpers.
 EOF
 }
 

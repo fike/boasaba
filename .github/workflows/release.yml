@@ -42,25 +42,6 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - name: Run locked unit tests
-        run: cargo test --workspace --locked
-
-      - name: Package deterministic adapter archive
-        env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+.*$ ]]; then
-            echo "Invalid release tag: $RELEASE_TAG" >&2
-            exit 1
-          fi
-          STAGE_NAME="boasaba-${RELEASE_TAG}-adapter"
-          mkdir -p "dist/${STAGE_NAME}"
-          cp -R Cargo.toml Cargo.lock src LICENSE NOTICE README.md "dist/${STAGE_NAME}/"
-          tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
-            -C dist -czf "dist/${STAGE_NAME}.tar.gz" "${STAGE_NAME}"
-          rm -rf "dist/${STAGE_NAME}"
-          ls -lh dist/
-
       - name: Install Uirapia v0.3.0 (SHA-256 verified)
         env:
           UIRAPIA_VERSION: v0.3.0
@@ -68,7 +49,7 @@ jobs:
           UIRAPIA_SHA256: e60a0bbd7da4a48c29eedc23ff01322ca7c924ca0690ff7ef6714e5f2f7a2c86
         run: |
           archive="uirapia-${UIRAPIA_VERSION}-${UIRAPIA_TARGET}.tar.gz"
-          curl -fsSL "https://github.com/fike/uirapia/releases/download/${UIRAPIA_VERSION}/${archive}" \
+          curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/fike/uirapia/releases/download/${UIRAPIA_VERSION}/${archive}" \
             -o "${RUNNER_TEMP}/${archive}"
           echo "${UIRAPIA_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum -c -
           tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}"
@@ -76,17 +57,18 @@ jobs:
           install -m 0755 "${RUNNER_TEMP}/uirapia-${UIRAPIA_VERSION}-${UIRAPIA_TARGET}/uirapia" "${RUNNER_TEMP}/bin/uirapia"
           echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
 
-      - name: Generate CycloneDX 1.6 SBOM with VEX
+      - name: Verify adapter, release parity, and package deterministic archive + SBOM
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+.*$ ]]; then
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
             echo "Invalid release tag: $RELEASE_TAG" >&2
             exit 1
           fi
           uirapia advisories sync .
-          uirapia sbom . --format cyclonedx --with-vex --baseline .uirapia-baseline.json \
-            --output "dist/boasaba-${RELEASE_TAG}.cdx.json"
+          ./scripts/verify.sh
+          ./scripts/release-check.sh --tag "$RELEASE_TAG"
+          ./scripts/package-release.sh --verify --offline --tag "$RELEASE_TAG" --out dist
           ls -lh dist/
 
       - name: Upload adapter release archive
