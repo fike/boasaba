@@ -15,21 +15,30 @@ categories = ["api-bindings", "virtualization"]
 [dependencies]
 aws-lc-rs = "1.20"
 base64 = "0.23"
-quatiara = { git = "https://github.com/fike/quatiara", rev = "292d5ce2d8517112517f311ae133e0d167deea3e", version = "0.2.0", default-features = false, features = ["client-transport"] }
+http = "1"
+prost = "0.14"
+quatiara = { git = "https://github.com/fike/quatiara", rev = "5e08fd65821efe349d8498174789d756a7ee9314", version = "0.2.0", default-features = false, features = ["client-transport"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tonic = { version = "0.14", default-features = false, features = ["codegen", "transport"] }
+tokio = { version = "1.45", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.14", default-features = false, features = ["codegen", "router", "transport"] }
+tonic-prost = "0.14"
+tracing = "0.1"
 
 [dev-dependencies]
+hyper-util = { version = "0.1", features = ["tokio"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 rustls-pki-types = "1.16"
 tempfile = "3.20"
-tokio = { version = "1.45", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging"] }
-tokio-stream = { version = "0.1", features = ["net"] }
-tonic = { version = "0.14", default-features = false, features = ["router"] }
+tower = "0.5"
+
+[[bin]]
+name = "boasaba-cri"
+path = "src/bin/boasaba-cri.rs"
 
 [lints.rust]
 unsafe_code = "forbid"

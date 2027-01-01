@@ -4,12 +4,24 @@
 use std::sync::Arc;
 
 use quatiara::v0::cotis_service_client::CotisServiceClient;
+use quatiara::v0::node_service_client::NodeServiceClient;
+use quatiara::v0::storage_service_client::StorageServiceClient;
 use quatiara::v0::{
-    CotisRecord, FreeCotisRequest, ListCotesRequest, StartCotisRequest, StopCotisRequest,
+    CotisRecord, CotisStats, ExecCotisInput, ExecCotisOpen, FreeCotisRequest, GetCotisRequest,
+    GetCotisStatsRequest, GetHardwareInventoryRequest, GetHardwareInventoryResponse,
+    GetStorageDiskUsageRequest, GetStorageDiskUsageResponse, GetTopologyRequest,
+    GetTopologyResponse, HotplugResourcesRequest, ImageRecord, ListCotesRequest,
+    ListCotisStatsRequest, ListImagesRequest, PruneImagesRequest, PruneImagesResponse,
+    PullImageRequest, PullImageResponse, ResourceLimits, StartCotisRequest, StopCotisRequest,
+    exec_cotis_input, exec_cotis_output,
 };
 use rustls::ClientConfig;
 use thiserror::Error;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
+
+const MAX_EXEC_SYNC_OUTPUT_BYTES: usize = 1024 * 1024;
 
 pub use quatiara::transport::{
     ClientTlsOptions, GatewayEndpoint as BoasabaEndpoint, MtlsClientMaterials,
@@ -47,6 +59,18 @@ pub enum BoasabaClientError {
     MissingRecord {
         /// RPC name whose response omitted `cotis`.
         rpc: &'static str,
+    },
+    /// Remote node (`v0.2.0`) does not implement a `v0.3.0` RPC (`Status::unimplemented`).
+    #[error(
+        "remote node does not support {rpc} (requires IbitusOS >= {min_node_version}): {detail}"
+    )]
+    UnsupportedByPeerVersion {
+        /// RPC name that returned `UNIMPLEMENTED`.
+        rpc: &'static str,
+        /// Minimum node version required for this RPC.
+        min_node_version: &'static str,
+        /// Server status message detail.
+        detail: String,
     },
 }
 
@@ -203,6 +227,27 @@ impl BoasabaClient {
         Ok(resp.removed)
     }
 
+    /// Wraps an already-configured Tonic [`Channel`] (useful for UDS tests and custom connectors).
+    #[must_use]
+    pub fn from_channel(channel: Channel) -> Self {
+        Self {
+            channel,
+            translator: DefaultCriTranslator::default(),
+        }
+    }
+
+    /// Returns a clone of the underlying gRPC [`Channel`].
+    #[must_use]
+    pub fn channel(&self) -> Channel {
+        self.channel.clone()
+    }
+
+    /// Returns a reference to the configured [`DefaultCriTranslator`].
+    #[must_use]
+    pub fn translator(&self) -> &DefaultCriTranslator {
+        &self.translator
+    }
+
     /// Lists all active/allocated sandboxes via `CotisService.ListCotes`.
     pub async fn list_pod_sandboxes(&self) -> Result<Vec<CotisRecord>, BoasabaClientError> {
         let resp = CotisServiceClient::new(self.channel.clone())
@@ -210,6 +255,192 @@ impl BoasabaClient {
             .await?
             .into_inner();
         Ok(resp.cotes)
+    }
+
+    /// Fetches a single Cotis record via `CotisService.GetCotis`.
+    pub async fn get_cotis(&self, cotis_id: &str) -> Result<CotisRecord, BoasabaClientError> {
+        crate::cri::validate_sandbox_id(cotis_id)?;
+        let resp = CotisServiceClient::new(self.channel.clone())
+            .get_cotis(GetCotisRequest {
+                cotis_id: cotis_id.to_owned(),
+            })
+            .await?
+            .into_inner();
+        resp.cotis
+            .ok_or(BoasabaClientError::MissingRecord { rpc: "GetCotis" })
+    }
+
+    /// Updates live resource limits via `CotisService.HotplugResources`.
+    pub async fn hotplug_resources(
+        &self,
+        cotis_id: &str,
+        limits: ResourceLimits,
+    ) -> Result<CotisRecord, BoasabaClientError> {
+        crate::cri::validate_sandbox_id(cotis_id)?;
+        let resp = CotisServiceClient::new(self.channel.clone())
+            .hotplug_resources(HotplugResourcesRequest {
+                cotis_id: cotis_id.to_owned(),
+                updated_limits: Some(limits),
+            })
+            .await?
+            .into_inner();
+        resp.cotis.ok_or(BoasabaClientError::MissingRecord {
+            rpc: "HotplugResources",
+        })
+    }
+
+    /// Fetches cgroup v2 stats for a single Cotis (`v0.3.0` RPC; skew-classified on `v0.2.0`).
+    pub async fn get_cotis_stats(&self, cotis_id: &str) -> Result<CotisStats, BoasabaClientError> {
+        crate::cri::validate_sandbox_id(cotis_id)?;
+        let resp = CotisServiceClient::new(self.channel.clone())
+            .get_cotis_stats(GetCotisStatsRequest {
+                cotis_id: cotis_id.to_owned(),
+            })
+            .await
+            .map_err(|s| crate::cri_v1::skew::classify_v030_rpc_status("GetCotisStats", s))?
+            .into_inner();
+        resp.stats.ok_or(BoasabaClientError::MissingRecord {
+            rpc: "GetCotisStats",
+        })
+    }
+
+    /// Lists cgroup v2 stats across all Cotes (`v0.3.0` RPC; skew-classified on `v0.2.0`).
+    pub async fn list_cotis_stats(&self) -> Result<Vec<CotisStats>, BoasabaClientError> {
+        let resp = CotisServiceClient::new(self.channel.clone())
+            .list_cotis_stats(ListCotisStatsRequest {})
+            .await
+            .map_err(|s| crate::cri_v1::skew::classify_v030_rpc_status("ListCotisStats", s))?
+            .into_inner();
+        Ok(resp.stats)
+    }
+
+    /// Executes a validated command synchronously inside `cotis_id` via `CotisService.ExecCotis`
+    /// (`v0.3.0` RPC), capping captured stdout/stderr at 1 MiB each.
+    pub async fn exec_cotis_sync(
+        &self,
+        cotis_id: &str,
+        command: Vec<String>,
+        timeout_seconds: u32,
+    ) -> Result<(Vec<u8>, Vec<u8>, i32), BoasabaClientError> {
+        crate::cri::validate_sandbox_id(cotis_id)?;
+        quatiara::validation::validate_workload_command(&command)
+            .map_err(|e| BridgeError::InvalidCommand(e.to_string()))?;
+        let (tx, rx) = mpsc::channel(4);
+        let _ = tx
+            .send(ExecCotisInput {
+                frame: Some(exec_cotis_input::Frame::Open(ExecCotisOpen {
+                    cotis_id: cotis_id.to_owned(),
+                    command,
+                    tty: false,
+                    stdin: false,
+                    stdout: true,
+                    stderr: true,
+                    timeout_seconds,
+                    cols: 0,
+                    rows: 0,
+                })),
+            })
+            .await;
+        drop(tx);
+        let mut out_stream = CotisServiceClient::new(self.channel.clone())
+            .exec_cotis(ReceiverStream::new(rx))
+            .await
+            .map_err(|s| crate::cri_v1::skew::classify_v030_rpc_status("ExecCotis", s))?
+            .into_inner();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exit_code = 0i32;
+        while let Some(msg) = out_stream
+            .message()
+            .await
+            .map_err(|s| crate::cri_v1::skew::classify_v030_rpc_status("ExecCotis", s))?
+        {
+            match msg.frame {
+                Some(exec_cotis_output::Frame::Stdout(chunk)) => {
+                    let rem = MAX_EXEC_SYNC_OUTPUT_BYTES.saturating_sub(stdout.len());
+                    stdout.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+                }
+                Some(exec_cotis_output::Frame::Stderr(chunk)) => {
+                    let rem = MAX_EXEC_SYNC_OUTPUT_BYTES.saturating_sub(stderr.len());
+                    stderr.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+                }
+                Some(exec_cotis_output::Frame::ExitCode(code)) => exit_code = code,
+                Some(exec_cotis_output::Frame::AuditEventId(_)) | None => {}
+            }
+        }
+        Ok((stdout, stderr, exit_code))
+    }
+
+    /// Pulls an OCI image via `StorageService.PullImage`.
+    pub async fn pull_image(
+        &self,
+        image_ref: &str,
+        expected_digest_sha256: &str,
+    ) -> Result<PullImageResponse, BoasabaClientError> {
+        let resp = StorageServiceClient::new(self.channel.clone())
+            .pull_image(PullImageRequest {
+                image_ref: image_ref.to_owned(),
+                expected_digest_sha256: expected_digest_sha256.to_owned(),
+                cosign_policy: None,
+            })
+            .await?
+            .into_inner();
+        Ok(resp)
+    }
+
+    /// Lists cached OCI images via `StorageService.ListImages`.
+    pub async fn list_images(&self) -> Result<Vec<ImageRecord>, BoasabaClientError> {
+        let resp = StorageServiceClient::new(self.channel.clone())
+            .list_images(ListImagesRequest {})
+            .await?
+            .into_inner();
+        Ok(resp.images)
+    }
+
+    /// Prunes unused OCI images via `StorageService.PruneImages`.
+    pub async fn prune_images(
+        &self,
+        req: PruneImagesRequest,
+    ) -> Result<PruneImagesResponse, BoasabaClientError> {
+        let resp = StorageServiceClient::new(self.channel.clone())
+            .prune_images(req)
+            .await?
+            .into_inner();
+        Ok(resp)
+    }
+
+    /// Queries OCI storage disk usage (`v0.3.0` RPC; skew-classified on `v0.2.0`).
+    pub async fn get_storage_disk_usage(
+        &self,
+    ) -> Result<GetStorageDiskUsageResponse, BoasabaClientError> {
+        let resp = StorageServiceClient::new(self.channel.clone())
+            .get_storage_disk_usage(GetStorageDiskUsageRequest {})
+            .await
+            .map_err(|s| crate::cri_v1::skew::classify_v030_rpc_status("GetStorageDiskUsage", s))?
+            .into_inner();
+        Ok(resp)
+    }
+
+    /// Queries node hardware inventory (`v0.3.0` RPC; skew-classified on `v0.2.0`).
+    pub async fn get_hardware_inventory(
+        &self,
+    ) -> Result<GetHardwareInventoryResponse, BoasabaClientError> {
+        let resp = NodeServiceClient::new(self.channel.clone())
+            .get_hardware_inventory(GetHardwareInventoryRequest {})
+            .await
+            .map_err(|s| crate::cri_v1::skew::classify_v030_rpc_status("GetHardwareInventory", s))?
+            .into_inner();
+        Ok(resp)
+    }
+
+    /// Queries node NUMA topology (`v0.3.0` RPC; skew-classified on `v0.2.0`).
+    pub async fn get_topology(&self) -> Result<GetTopologyResponse, BoasabaClientError> {
+        let resp = NodeServiceClient::new(self.channel.clone())
+            .get_topology(GetTopologyRequest {})
+            .await
+            .map_err(|s| crate::cri_v1::skew::classify_v030_rpc_status("GetTopology", s))?
+            .into_inner();
+        Ok(resp)
     }
 }
 

@@ -230,6 +230,51 @@ impl CotisService for MockCotisServer {
     ) -> Result<Response<Self::OpenDebugSessionStream>, Status> {
         Err(Status::unimplemented("unused"))
     }
+    type ExecCotisStream =
+        tokio_stream::wrappers::ReceiverStream<Result<quatiara::v0::ExecCotisOutput, Status>>;
+    type AttachCotisStream =
+        tokio_stream::wrappers::ReceiverStream<Result<quatiara::v0::AttachCotisOutput, Status>>;
+    type StreamCotisLogsStream =
+        tokio_stream::wrappers::ReceiverStream<Result<quatiara::v0::CotisLogEntry, Status>>;
+    type PortForwardCotisStream = tokio_stream::wrappers::ReceiverStream<
+        Result<quatiara::v0::PortForwardCotisOutput, Status>,
+    >;
+    async fn exec_cotis(
+        &self,
+        _: Request<tonic::Streaming<quatiara::v0::ExecCotisInput>>,
+    ) -> Result<Response<Self::ExecCotisStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn attach_cotis(
+        &self,
+        _: Request<tonic::Streaming<quatiara::v0::AttachCotisInput>>,
+    ) -> Result<Response<Self::AttachCotisStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn stream_cotis_logs(
+        &self,
+        _: Request<quatiara::v0::StreamCotisLogsRequest>,
+    ) -> Result<Response<Self::StreamCotisLogsStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn port_forward_cotis(
+        &self,
+        _: Request<tonic::Streaming<quatiara::v0::PortForwardCotisInput>>,
+    ) -> Result<Response<Self::PortForwardCotisStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn get_cotis_stats(
+        &self,
+        _: Request<quatiara::v0::GetCotisStatsRequest>,
+    ) -> Result<Response<quatiara::v0::GetCotisStatsResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn list_cotis_stats(
+        &self,
+        _: Request<quatiara::v0::ListCotisStatsRequest>,
+    ) -> Result<Response<quatiara::v0::ListCotisStatsResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
 }
 
 struct TestPki {
