@@ -229,7 +229,7 @@ case "$REPO_ID" in
     mkdir -p "$STAGE_DIR"
     cp -R proto wit policy docs LICENSE NOTICE README.md "${STAGE_DIR}/"
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
-      -C "$OUT_ABS" -czf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
+      -C "$OUT_ABS" -I 'gzip -n' -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"
     uirapia sbom . --format cyclonedx --with-vex --baseline .uirapia-baseline.json \
       --output "${OUT_ABS}/quatiara-${TAG}.cdx.json"
@@ -241,7 +241,7 @@ case "$REPO_ID" in
     mkdir -p "$STAGE_DIR"
     cp -R Cargo.toml Cargo.lock src LICENSE NOTICE README.md "${STAGE_DIR}/"
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
-      -C "$OUT_ABS" -czf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
+      -C "$OUT_ABS" -I 'gzip -n' -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"
     uirapia sbom . --format cyclonedx --with-vex --baseline .uirapia-baseline.json \
       --output "${OUT_ABS}/boasaba-${TAG}.cdx.json"
@@ -272,7 +272,7 @@ case "$REPO_ID" in
       LICENSE NOTICE README.md \
       "${STAGE_DIR}/"
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
-      -C "$OUT_ABS" -czf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
+      -C "$OUT_ABS" -I 'gzip -n' -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"
     uirapia sbom . --format cyclonedx --with-vex --baseline .uirapia-baseline.json \
       --output "${OUT_ABS}/ibitus-os-${TAG}.cdx.json"
@@ -284,7 +284,7 @@ case "$REPO_ID" in
     mkdir -p "$STAGE_DIR"
     cp -R kernel image scripts toolchain benchmarks docs LICENSE NOTICE README.md "${STAGE_DIR}/"
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
-      -C "$OUT_ABS" -czf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
+      -C "$OUT_ABS" -I 'gzip -n' -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"
     uirapia sbom . --format cyclonedx \
       --output "${OUT_ABS}/monangar-${TAG}.cdx.json"

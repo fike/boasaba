@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand::SystemRandom;
@@ -33,6 +34,10 @@ pub const DEFAULT_ATTESTATION_TTL_MS: u64 = 5 * 60 * 1000;
 pub const DEFAULT_MAX_ATTESTATION_TTL_MS: u64 = 15 * 60 * 1000;
 /// Default maximum accepted forward clock skew (30 seconds).
 pub const DEFAULT_MAX_CLOCK_SKEW_MS: u64 = 30 * 1000;
+/// Maximum permitted byte length of a workload container image reference.
+pub const MAX_IMAGE_REF_BYTES: usize = 512;
+/// Default maximum number of unexpired nonces retained in [`TrustedWorkloadVerifier`]'s replay cache.
+pub const DEFAULT_MAX_SEEN_NONCES: usize = 16_384;
 
 const MAX_ATTESTATION_ENVELOPE_BYTES: usize = 8 * 1024;
 const MAX_ATTESTATION_KID_BYTES: usize = 128;
@@ -85,6 +90,7 @@ pub struct ExternalSandboxRequest {
 
 /// Versioned, clock-bounded Ed25519 provenance attestation envelope for `trusted_workload` requests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrustAttestationEnvelope {
     /// Envelope schema version (must equal [`TRUST_ATTESTATION_ENVELOPE_VERSION`]).
     pub version: u8,
@@ -134,6 +140,9 @@ pub enum BridgeError {
         /// Trust domain carried by the workload SPIFFE URI.
         actual: String,
     },
+    /// Graceful shutdown timeout exceeded `quatiara::validation::MAX_GRACE_SECONDS`.
+    #[error("invalid grace_seconds '{0}' (must be in 0..=300)")]
+    InvalidGraceSeconds(u32),
     /// Cryptographic provenance attestation for Tier 1 OCI is missing or invalid.
     #[error("invalid Tier-1 trust attestation: {0}")]
     InvalidTrustAttestation(String),
@@ -169,13 +178,14 @@ fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), BridgeError>
     Ok(())
 }
 
-/// Returns `true` if `image_ref` is pinned to a lowercase 64-hex `sha256` digest without traversal
-/// or whitespace/control characters.
+/// Returns `true` if `image_ref` is bounded, pinned to a lowercase 64-hex `sha256` digest, and
+/// contains no traversal or whitespace/control characters.
 #[must_use]
 pub fn is_digest_pinned_image_ref(image_ref: &str) -> bool {
-    if image_ref
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control())
+    if image_ref.len() > MAX_IMAGE_REF_BYTES
+        || image_ref
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
         || image_ref.contains("..")
     {
         return false;
@@ -323,14 +333,29 @@ pub fn canonical_trust_payload(
 }
 
 /// Verifies versioned Ed25519 `trusted_workload` provenance envelopes against one or more pinned
-/// orchestrator signing public keys (`kid` rotation supported).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// orchestrator signing public keys (`kid` rotation supported) with bounded TTL-expiring nonce
+/// replay protection.
+#[derive(Debug, Clone)]
 pub struct TrustedWorkloadVerifier {
     keys: BTreeMap<String, [u8; 32]>,
     expected_scope: Option<String>,
     max_ttl_ms: u64,
     max_clock_skew_ms: u64,
+    max_seen_nonces: usize,
+    seen_nonces: Arc<Mutex<BTreeMap<String, u64>>>,
 }
+
+impl PartialEq for TrustedWorkloadVerifier {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys == other.keys
+            && self.expected_scope == other.expected_scope
+            && self.max_ttl_ms == other.max_ttl_ms
+            && self.max_clock_skew_ms == other.max_clock_skew_ms
+            && self.max_seen_nonces == other.max_seen_nonces
+    }
+}
+
+impl Eq for TrustedWorkloadVerifier {}
 
 impl TrustedWorkloadVerifier {
     /// Constructs a verifier pinned to a single raw 32-byte Ed25519 public key under
@@ -344,6 +369,8 @@ impl TrustedWorkloadVerifier {
             expected_scope: None,
             max_ttl_ms: DEFAULT_MAX_ATTESTATION_TTL_MS,
             max_clock_skew_ms: DEFAULT_MAX_CLOCK_SKEW_MS,
+            max_seen_nonces: DEFAULT_MAX_SEEN_NONCES,
+            seen_nonces: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -366,6 +393,8 @@ impl TrustedWorkloadVerifier {
             expected_scope: None,
             max_ttl_ms: DEFAULT_MAX_ATTESTATION_TTL_MS,
             max_clock_skew_ms: DEFAULT_MAX_CLOCK_SKEW_MS,
+            max_seen_nonces: DEFAULT_MAX_SEEN_NONCES,
+            seen_nonces: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
@@ -413,6 +442,17 @@ impl TrustedWorkloadVerifier {
     pub const fn with_max_clock_skew_ms(mut self, max_clock_skew_ms: u64) -> Self {
         self.max_clock_skew_ms = max_clock_skew_ms;
         self
+    }
+
+    /// Sets the maximum number of unexpired nonces kept in the replay cache.
+    pub fn with_max_seen_nonces(mut self, max_seen_nonces: usize) -> Result<Self, BridgeError> {
+        if max_seen_nonces == 0 {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "max_seen_nonces must be positive".to_owned(),
+            ));
+        }
+        self.max_seen_nonces = max_seen_nonces;
+        Ok(self)
     }
 
     /// Verifies `req.trust_attestation_b64` against the current system wall clock.
@@ -566,7 +606,29 @@ impl TrustedWorkloadVerifier {
             .map_err(|_| {
                 BridgeError::InvalidTrustAttestation("Ed25519 signature verification failed".into())
             })?;
-        Ok((VerifiedTrustProof::new(), env_json))
+        let replay_key = format!("{}\0{}\0{}", envelope.scope, envelope.kid, envelope.nonce);
+        let mut seen = self.seen_nonces.lock().map_err(|_| {
+            BridgeError::InvalidTrustAttestation("attestation replay cache lock poisoned".into())
+        })?;
+        seen.retain(|_, exp| *exp > now_unix_ms);
+        if seen.contains_key(&replay_key) {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "attestation nonce replay detected".to_owned(),
+            ));
+        }
+        if seen.len() >= self.max_seen_nonces {
+            return Err(BridgeError::InvalidTrustAttestation(
+                "attestation nonce replay cache saturated".to_owned(),
+            ));
+        }
+        seen.insert(replay_key, envelope.expires_unix_ms);
+        drop(seen);
+        let canonical_json = serde_json::to_vec(&envelope).map_err(|e| {
+            BridgeError::InvalidTrustAttestation(format!(
+                "failed to re-serialize canonical envelope JSON: {e}"
+            ))
+        })?;
+        Ok((VerifiedTrustProof::new(), canonical_json))
     }
 }
 
@@ -816,9 +878,10 @@ fn is_valid_sandbox_id(id: &str) -> bool {
 }
 
 fn validate_image_ref(image_ref: &str) -> Result<(), BridgeError> {
-    if image_ref
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control())
+    if image_ref.len() > MAX_IMAGE_REF_BYTES
+        || image_ref
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
         || image_ref.contains("..")
     {
         return Err(BridgeError::InvalidImageRef(image_ref.to_owned()));
@@ -866,11 +929,8 @@ impl OrchestratorBridge for DefaultCriTranslator {
                         actual: parsed.trust_domain().to_owned(),
                     });
                 }
-                if !parsed
-                    .path()
-                    .strip_prefix("/workload/")
-                    .is_some_and(|rest| !rest.is_empty())
-                {
+                let expected_path = format!("/workload/{}", req.sandbox_id);
+                if parsed.path() != expected_path {
                     return Err(BridgeError::InvalidSpiffePath(parsed.path().to_owned()));
                 }
                 Some(parsed.to_proto())
@@ -963,7 +1023,7 @@ mod tests {
                 cpu_period_micros: None,
                 io_weight: None,
             },
-            workload_spiffe_uri: Some("spiffe://ibitus.internal/workload/pg-01".to_owned()),
+            workload_spiffe_uri: Some("spiffe://ibitus.internal/workload/pod-pg-01".to_owned()),
             mounts: vec![
                 ExternalMount {
                     source: "/var/lib/ibitus/images/pg".to_owned(),
@@ -995,7 +1055,7 @@ mod tests {
         assert!(!spec.trusted_workload);
         assert!(spec.mounts[0].virtio_fs_dax);
         assert!(!spec.mounts[1].virtio_fs_dax);
-        assert_eq!(spec.workload_spiffe_id.unwrap().path, "/workload/pg-01");
+        assert_eq!(spec.workload_spiffe_id.unwrap().path, "/workload/pod-pg-01");
 
         // Spaces (0x20) in canonical mount paths remain accepted while controls (< 0x20, 0x7f) fail.
         let mut with_space = req;
@@ -1061,7 +1121,7 @@ mod tests {
                 cpu_period_micros: None,
                 io_weight: None,
             },
-            workload_spiffe_uri: Some("spiffe://ibitus.internal/workload/probe".to_owned()),
+            workload_spiffe_uri: Some("spiffe://ibitus.internal/workload/oci-probe-01".to_owned()),
             mounts: vec![ExternalMount {
                 source: "/var/lib/ibitus/images/probe".to_owned(),
                 destination: "/opt/probe".to_owned(),
@@ -1606,18 +1666,26 @@ mod tests {
             .unwrap()
             .with_verifier(verifier);
 
-        // Invalid trust domains fail closed.
-        for bad_domain in ["", "ibitus.internal/path", "not a domain", "a.internal?x=1"] {
-            assert!(
-                DefaultCriTranslator::new()
-                    .with_expected_trust_domain(bad_domain)
-                    .is_err()
+        // Invalid trust domains fail closed with InvalidTrustDomain (never QueryOrFragmentNotAllowed).
+        for bad_domain in [
+            "",
+            "ibitus.internal/path",
+            "not a domain",
+            "a.internal?x=1",
+            "a.internal#frag",
+        ] {
+            assert_eq!(
+                DefaultCriTranslator::new().with_expected_trust_domain(bad_domain),
+                Err(BridgeError::Spiffe(SpiffeError::InvalidTrustDomain(
+                    bad_domain.to_owned()
+                )))
             );
         }
 
         // Cross-domain workload SPIFFE ID rejected even with otherwise valid request.
         let mut wrong_domain = sample_microvm_request();
-        wrong_domain.workload_spiffe_uri = Some("spiffe://evil.internal/workload/pg-01".to_owned());
+        wrong_domain.workload_spiffe_uri =
+            Some("spiffe://evil.internal/workload/pod-pg-01".to_owned());
         assert!(matches!(
             translator.translate_allocate(&wrong_domain),
             Err(BridgeError::UntrustedSpiffeDomain { .. })
@@ -1637,5 +1705,287 @@ mod tests {
         assert_eq!(limits.cpu_quota_micros, 200_000);
         assert_eq!(limits.cpu_period_micros, 100_000);
         assert_eq!(limits.io_weight, 400);
+    }
+
+    #[test]
+    fn enforces_nonce_replay_cache_deny_unknown_fields_exact_spiffe_and_image_bound() {
+        let signer = TrustAttestationSigner::generate().unwrap();
+        assert!(signer.verifier().unwrap().with_max_seen_nonces(0).is_err());
+        let verifier = signer.verifier().unwrap().with_max_seen_nonces(2).unwrap();
+        assert_eq!(verifier, verifier.clone());
+
+        let now = 1_700_000_000_000u64;
+        let mut req = sample_microvm_request();
+        req.runtime.trusted_workload = true;
+        let n1 = generate_nonce_hex().unwrap();
+        let n2 = generate_nonce_hex().unwrap();
+        let n3 = generate_nonce_hex().unwrap();
+
+        // Replay rejected before expiry; accepted again after expiry prune.
+        let env1 = signer.sign_envelope_at(&req, now, 60_000, &n1).unwrap();
+        // Inject pretty whitespace to confirm canonical re-serialization strips non-canonical bytes.
+        let pretty_env1 = serde_json::to_string_pretty(&env1).unwrap();
+        req.trust_attestation_b64 = Some(STANDARD.encode(pretty_env1.as_bytes()));
+        let (_, extracted) = verifier.verify_and_extract_at(&req, now).unwrap();
+        assert_eq!(extracted, serde_json::to_vec(&env1).unwrap());
+        assert!(!extracted.contains(&b'\n'));
+        assert!(matches!(
+            verifier.verify_and_extract_at(&req, now + 59_999),
+            Err(BridgeError::InvalidTrustAttestation(ref msg)) if msg.contains("replay")
+        ));
+
+        // Cache saturation fails closed at max_seen_nonces = 2.
+        req.trust_attestation_b64 = Some(signer.sign_at(&req, now, 60_000, &n2).unwrap());
+        assert!(verifier.verify_and_extract_at(&req, now).is_ok());
+        req.trust_attestation_b64 = Some(signer.sign_at(&req, now, 60_000, &n3).unwrap());
+        assert!(matches!(
+            verifier.verify_and_extract_at(&req, now),
+            Err(BridgeError::InvalidTrustAttestation(ref msg)) if msg.contains("saturated")
+        ));
+
+        // Once expired (now + 60_000), old nonces are pruned and n3 succeeds.
+        req.trust_attestation_b64 = Some(signer.sign_at(&req, now + 60_000, 60_000, &n3).unwrap());
+        assert!(verifier.verify_and_extract_at(&req, now + 60_000).is_ok());
+
+        // Unknown JSON field rejected by #[serde(deny_unknown_fields)].
+        let mut raw_obj: serde_json::Value = serde_json::to_value(&env1).unwrap();
+        raw_obj
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".to_owned(), serde_json::json!("smuggled"));
+        req.trust_attestation_b64 = Some(STANDARD.encode(serde_json::to_vec(&raw_obj).unwrap()));
+        assert!(matches!(
+            verifier.verify_and_extract_at(&req, now),
+            Err(BridgeError::InvalidTrustAttestation(_))
+        ));
+
+        // Exact /workload/<sandbox_id> matching (rejects nested, reserved, or mismatched IDs).
+        let translator = DefaultCriTranslator::default();
+        for bad_spiffe in [
+            "spiffe://ibitus.internal/workload/pod-pg-01/sub",
+            "spiffe://ibitus.internal/workload/oquenad",
+            "spiffe://ibitus.internal/workload/other-id",
+        ] {
+            let mut r = sample_microvm_request();
+            r.workload_spiffe_uri = Some(bad_spiffe.to_owned());
+            assert!(
+                matches!(
+                    translator.translate_allocate(&r),
+                    Err(BridgeError::InvalidSpiffePath(_))
+                ),
+                "expected InvalidSpiffePath for {bad_spiffe}"
+            );
+        }
+
+        // Exact MAX_IMAGE_REF_BYTES boundary (512 ok, 513 err).
+        let prefix = "oci://r/";
+        let suffix = format!("@sha256:{PINNED_DIGEST}");
+        let pad_len = MAX_IMAGE_REF_BYTES - prefix.len() - suffix.len();
+        let exact_img = format!("{prefix}{}{suffix}", "a".repeat(pad_len));
+        assert_eq!(exact_img.len(), MAX_IMAGE_REF_BYTES);
+        assert!(is_digest_pinned_image_ref(&exact_img));
+        let mut ok_img_req = sample_microvm_request();
+        ok_img_req.image_ref = exact_img;
+        assert!(translator.translate_allocate(&ok_img_req).is_ok());
+        let too_long_img = format!("{prefix}{}{suffix}", "a".repeat(pad_len + 1));
+        assert_eq!(too_long_img.len(), MAX_IMAGE_REF_BYTES + 1);
+        assert!(!is_digest_pinned_image_ref(&too_long_img));
+        ok_img_req.image_ref = too_long_img;
+        assert!(matches!(
+            translator.translate_allocate(&ok_img_req),
+            Err(BridgeError::InvalidImageRef(_))
+        ));
+    }
+
+    #[test]
+    fn pins_attestation_constants_payload_encoding_digest_checks_and_verifier_eq() {
+        assert_eq!(DEFAULT_ATTESTATION_TTL_MS, 300_000);
+        assert_eq!(DEFAULT_MAX_ATTESTATION_TTL_MS, 900_000);
+        assert_eq!(DEFAULT_MAX_CLOCK_SKEW_MS, 30_000);
+        assert_eq!(MAX_ATTESTATION_ENVELOPE_BYTES, 8_192);
+
+        let mut encoded = Vec::new();
+        push_len_prefixed(&mut encoded, b"abc").unwrap();
+        assert_eq!(encoded, vec![3, 0, 0, 0, b'a', b'b', b'c']);
+
+        // Individual rejection branches in is_digest_pinned_image_ref.
+        let bad_refs = [
+            format!("oci://r/a b@sha256:{PINNED_DIGEST}"),
+            format!("oci://r/a\x07b@sha256:{PINNED_DIGEST}"),
+            format!("oci://r/../a@sha256:{PINNED_DIGEST}"),
+            format!("@sha256:{PINNED_DIGEST}"),
+            format!("   @sha256:{PINNED_DIGEST}"),
+            format!("oci://r/a@b@sha256:{PINNED_DIGEST}"),
+            format!("oci://r/a@sha256:{}", &PINNED_DIGEST[..63]),
+            format!("oci://r/a@sha256:{PINNED_DIGEST}0"),
+            format!("oci://r/a@sha256:{}", PINNED_DIGEST.to_ascii_uppercase()),
+            format!("oci://r/a@sha256:g{}", &PINNED_DIGEST[1..]),
+        ];
+        for bad_ref in bad_refs {
+            assert!(
+                !is_digest_pinned_image_ref(&bad_ref),
+                "expected invalid digest-pinned image_ref: {bad_ref:?}"
+            );
+        }
+
+        // PartialEq compares every verifier configuration field (except seen_nonces).
+        let base = TrustedWorkloadVerifier::from_ed25519_public_key([1u8; 32]);
+        assert_eq!(base, base.clone());
+        assert_ne!(
+            base,
+            TrustedWorkloadVerifier::from_ed25519_public_key([2u8; 32])
+        );
+        assert_ne!(base, base.clone().with_expected_scope("scope-a").unwrap());
+        assert_ne!(base, base.clone().with_max_ttl_ms(60_000).unwrap());
+        assert_ne!(base, base.clone().with_max_clock_skew_ms(1_000));
+        assert_ne!(base, base.clone().with_max_seen_nonces(4).unwrap());
+
+        // Exact boundary checks on base64 envelope length, decoded JSON length, TTL, skew, sig len.
+        let signer = TrustAttestationSigner::generate().unwrap();
+        let verifier = signer
+            .verifier()
+            .unwrap()
+            .with_max_ttl_ms(60_000)
+            .unwrap()
+            .with_max_clock_skew_ms(5_000);
+        let now = 1_700_000_000_000u64;
+        let mut req = sample_microvm_request();
+        req.runtime.trusted_workload = true;
+
+        let max_b64 = MAX_ATTESTATION_ENVELOPE_BYTES.div_ceil(3) * 4;
+        assert_eq!(max_b64, 10_924);
+        let mut b64_exact_req = req.clone();
+        b64_exact_req.trust_attestation_b64 = Some(STANDARD.encode(vec![b' '; 8_192]));
+        assert_eq!(
+            b64_exact_req.trust_attestation_b64.as_ref().unwrap().len(),
+            max_b64
+        );
+        assert!(matches!(
+            verifier.verify_and_extract_at(&b64_exact_req, now),
+            Err(BridgeError::InvalidTrustAttestation(ref m)) if m.contains("invalid envelope JSON")
+        ));
+        let mut b64_over_one = req.clone();
+        b64_over_one.trust_attestation_b64 = Some("A".repeat(max_b64 + 1));
+        assert!(matches!(
+            verifier.verify_and_extract_at(&b64_over_one, now),
+            Err(BridgeError::InvalidTrustAttestation(ref m))
+                if m == "attestation envelope exceeds maximum allowed size"
+        ));
+        let mut b64_over_two = req.clone();
+        b64_over_two.trust_attestation_b64 = Some("A".repeat(max_b64 + 2));
+        assert!(matches!(
+            verifier.verify_and_extract_at(&b64_over_two, now),
+            Err(BridgeError::InvalidTrustAttestation(ref m))
+                if m == "attestation envelope exceeds maximum allowed size"
+        ));
+
+        let mut decoded_over = req.clone();
+        decoded_over.trust_attestation_b64 = Some(STANDARD.encode(vec![b' '; 8_193]));
+        assert_eq!(
+            decoded_over.trust_attestation_b64.as_ref().unwrap().len(),
+            max_b64
+        );
+        assert!(matches!(
+            verifier.verify_and_extract_at(&decoded_over, now),
+            Err(BridgeError::InvalidTrustAttestation(ref m))
+                if m == "decoded attestation envelope exceeds maximum allowed size"
+        ));
+
+        // Exact TTL boundary (60_000 ok, 60_001 err).
+        let mut ttl_ok = req.clone();
+        let nonce_ttl_ok = generate_nonce_hex().unwrap();
+        ttl_ok.trust_attestation_b64 =
+            Some(signer.sign_at(&ttl_ok, now, 60_000, &nonce_ttl_ok).unwrap());
+        assert!(verifier.verify_and_extract_at(&ttl_ok, now).is_ok());
+        let mut ttl_over = req.clone();
+        let nonce_ttl_over = generate_nonce_hex().unwrap();
+        ttl_over.trust_attestation_b64 = Some(
+            signer
+                .sign_at(&ttl_over, now, 60_001, &nonce_ttl_over)
+                .unwrap(),
+        );
+        assert!(matches!(
+            verifier.verify_and_extract_at(&ttl_over, now),
+            Err(BridgeError::InvalidTrustAttestation(ref m))
+                if m == "attestation TTL exceeds verifier maximum"
+        ));
+
+        // Exact forward clock skew boundary (now + 5_000 ok, now + 5_001 err).
+        let mut skew_ok = req.clone();
+        let nonce_skew_ok = generate_nonce_hex().unwrap();
+        skew_ok.trust_attestation_b64 = Some(
+            signer
+                .sign_at(&skew_ok, now + 5_000, 60_000, &nonce_skew_ok)
+                .unwrap(),
+        );
+        assert!(verifier.verify_and_extract_at(&skew_ok, now).is_ok());
+        let mut skew_over = req.clone();
+        let nonce_skew_over = generate_nonce_hex().unwrap();
+        skew_over.trust_attestation_b64 = Some(
+            signer
+                .sign_at(&skew_over, now + 5_001, 60_000, &nonce_skew_over)
+                .unwrap(),
+        );
+        assert!(matches!(
+            verifier.verify_and_extract_at(&skew_over, now),
+            Err(BridgeError::InvalidTrustAttestation(ref m))
+                if m == "attestation issued_unix_ms is in the future beyond clock skew"
+        ));
+
+        // Exact signature base64 length boundary (128 ok past length check, 129 & 130 err).
+        let nonce_sig = generate_nonce_hex().unwrap();
+        let base_env = signer
+            .sign_envelope_at(&req, now, 60_000, &nonce_sig)
+            .unwrap();
+        let mut sig_128 = base_env.clone();
+        sig_128.signature_b64 = "A".repeat(128);
+        let mut sig_req = req.clone();
+        sig_req.trust_attestation_b64 =
+            Some(STANDARD.encode(serde_json::to_vec(&sig_128).unwrap()));
+        assert!(matches!(
+            verifier.verify_and_extract_at(&sig_req, now),
+            Err(BridgeError::InvalidTrustAttestation(ref m))
+                if m.contains("expected 64-byte Ed25519 signature")
+        ));
+        for len in [129, 130] {
+            let mut sig_over = base_env.clone();
+            sig_over.signature_b64 = "A".repeat(len);
+            sig_req.trust_attestation_b64 =
+                Some(STANDARD.encode(serde_json::to_vec(&sig_over).unwrap()));
+            assert!(matches!(
+                verifier.verify_and_extract_at(&sig_req, now),
+                Err(BridgeError::InvalidTrustAttestation(ref m))
+                    if m == "signature base64 exceeds maximum length"
+            ));
+        }
+    }
+
+    #[test]
+    fn replays_tracked_fuzz_seed_corpus_deterministically() {
+        let seed_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fuzz/corpus/fuzz_tier_mapper_and_cri");
+        let entries: Vec<_> = std::fs::read_dir(&seed_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("seed_"))
+            })
+            .collect();
+        assert!(entries.len() >= 3, "expected at least 3 tracked seed files");
+        let translator = DefaultCriTranslator::default();
+        for entry in entries {
+            let bytes = std::fs::read(entry.path()).unwrap();
+            if let Ok(req) = serde_json::from_slice::<RuntimeClassRequest>(&bytes) {
+                let _ = TierMapper::map(&req);
+            }
+            if let Ok(sandbox) = serde_json::from_slice::<ExternalSandboxRequest>(&bytes) {
+                let _ = translator.translate_allocate(&sandbox);
+            }
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                let _ = crate::client::BoasabaEndpoint::parse(text);
+            }
+        }
     }
 }

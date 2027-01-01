@@ -369,6 +369,13 @@ mod tests {
             TierMapper::map(&huge_mem),
             Err(MapperError::InvalidResourceLimits)
         );
+        assert_eq!(MIN_MEMORY_MAX_BYTES, 4_194_304);
+        assert_eq!(MAX_CPU_QUOTA_MICROS, 256_000_000);
+
+        let mut max_pids_ok = base_req("ibitus-firecracker");
+        max_pids_ok.pids_max = MAX_PIDS_MAX;
+        assert!(TierMapper::map(&max_pids_ok).is_ok());
+
         let mut huge_pids = base_req("ibitus-firecracker");
         huge_pids.pids_max = MAX_PIDS_MAX + 1;
         assert_eq!(

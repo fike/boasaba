@@ -12,7 +12,8 @@ use thiserror::Error;
 use tonic::transport::Channel;
 
 pub use quatiara::transport::{
-    GatewayEndpoint as BoasabaEndpoint, MtlsClientMaterials, TransportError, TransportTimeouts,
+    ClientTlsOptions, GatewayEndpoint as BoasabaEndpoint, MtlsClientMaterials,
+    ReloadableClientCertResolver, ServerVerificationMode, TransportError, TransportTimeouts,
     expected_oquenad_spiffe,
 };
 
@@ -55,10 +56,20 @@ pub fn build_mtls_client_config(
     materials: &MtlsClientMaterials,
     trust_domain: &str,
 ) -> Result<Arc<ClientConfig>, BoasabaClientError> {
+    build_mtls_client_config_with_options(materials, trust_domain, ClientTlsOptions::default())
+}
+
+/// Builds a TLS 1.3 `rustls::ClientConfig` with explicit post-quantum and server verification mode
+/// options (including [`ServerVerificationMode::SpiffeOnly`] for pure URI-SAN SPIRE X.509-SVIDs).
+pub fn build_mtls_client_config_with_options(
+    materials: &MtlsClientMaterials,
+    trust_domain: &str,
+    options: ClientTlsOptions,
+) -> Result<Arc<ClientConfig>, BoasabaClientError> {
     let expected = expected_oquenad_spiffe(trust_domain)?;
-    Ok(quatiara::transport::build_mtls_client_config(
-        materials, &expected,
-    )?)
+    let (cfg, _) =
+        quatiara::transport::build_mtls_client_config_reloadable(materials, &expected, options)?;
+    Ok(cfg)
 }
 
 /// Node-agnostic mTLS gRPC client driving `quatiara.v0.CotisService` directly.
@@ -167,6 +178,8 @@ impl BoasabaClient {
         grace_seconds: u32,
     ) -> Result<CotisRecord, BoasabaClientError> {
         crate::cri::validate_sandbox_id(sandbox_id)?;
+        quatiara::validation::validate_grace_seconds(grace_seconds)
+            .map_err(|_| BridgeError::InvalidGraceSeconds(grace_seconds))?;
         let resp = CotisServiceClient::new(self.channel.clone())
             .stop_cotis(StopCotisRequest {
                 cotis_id: sandbox_id.to_owned(),
