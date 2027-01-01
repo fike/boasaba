@@ -17,6 +17,7 @@ body:
       options:
         - src/tier_mapper.rs (RuntimeClass & workload isolation rules)
         - src/cri.rs (CRI -> quatiara.v0.CotisSpec bridge)
+        - src/cri_server.rs & src/bin/boasaba-cri.rs (CRI v1 UDS daemon & streaming bridge)
         - src/client.rs (PQ-TLS 1.3 mTLS BoasabaClient)
     validations:
       required: true

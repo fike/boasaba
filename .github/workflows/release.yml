@@ -66,8 +66,8 @@ jobs:
             exit 1
           fi
           uirapia advisories sync .
-          ./scripts/verify.sh
-          ./scripts/release-check.sh --tag "$RELEASE_TAG"
+          ./scripts/verify.sh --strict
+          ./scripts/release-check.sh --tag "$RELEASE_TAG" --skip-verify
           ./scripts/package-release.sh --verify --offline --tag "$RELEASE_TAG" --out dist
           ls -lh dist/
 
