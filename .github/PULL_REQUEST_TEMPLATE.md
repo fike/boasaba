@@ -12,6 +12,7 @@ Closes #
 ## Verification Checklist
 
 - [ ] Commits are signed off with Developer Certificate of Origin (`git commit -s`)
-- [ ] `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass locally
-- [ ] `cargo test --workspace --locked` and line coverage (`>= 80%`) pass locally
-- [ ] `cargo deny check` and `uirapia scan .` report zero violations or findings
+- [ ] Each commit is an atomic logical change that builds and passes tests independently
+- [ ] `./scripts/verify.sh --strict` passes (SPDX, `shellcheck`, `actionlint`, harness parity, `fmt`, `clippy`, `fuzz-clippy`, `cargo-nextest`/`cargo test`, `rustdoc`, `cargo deny`, and `uirapia scan .`)
+- [ ] Line coverage (`>= 80%`) passes locally
+- [ ] ADR-0001 decoupling preserved (zero `ibitus-os` crate/path dependencies or internal imports)
