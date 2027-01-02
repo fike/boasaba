@@ -174,7 +174,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "boasaba"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -857,8 +857,8 @@ dependencies = [
 
 [[package]]
 name = "quatiara"
-version = "0.2.0"
-source = "git+https://github.com/fike/quatiara?rev=0f2f1c45001c88b032fd706458e36d5eedb26ac8#0f2f1c45001c88b032fd706458e36d5eedb26ac8"
+version = "0.3.0"
+source = "git+https://github.com/fike/quatiara?tag=v0.3.0#b3eeda0bad81ab7b61301d08a2499390bf8c914f"
 dependencies = [
  "hyper-util",
  "libc",
