@@ -1172,21 +1172,16 @@ mod tests {
         prop_spec.mounts[0].propagation = 2;
         let mut parent_spec = base_spec.clone();
         parent_spec.parent_cotis_id = "parent-pod-01".to_owned();
+        let test_nonce = generate_nonce_hex().unwrap();
         let p_base =
-            canonical_cotis_spec_trust_payload(&base_spec, "k1", "s1", 10, 20, "nonce-value-0001")
+            canonical_cotis_spec_trust_payload(&base_spec, "k1", "s1", 10, 20, &test_nonce)
                 .unwrap();
         let p_prop =
-            canonical_cotis_spec_trust_payload(&prop_spec, "k1", "s1", 10, 20, "nonce-value-0001")
+            canonical_cotis_spec_trust_payload(&prop_spec, "k1", "s1", 10, 20, &test_nonce)
                 .unwrap();
-        let p_parent = canonical_cotis_spec_trust_payload(
-            &parent_spec,
-            "k1",
-            "s1",
-            10,
-            20,
-            "nonce-value-0001",
-        )
-        .unwrap();
+        let p_parent =
+            canonical_cotis_spec_trust_payload(&parent_spec, "k1", "s1", 10, 20, &test_nonce)
+                .unwrap();
         assert_ne!(p_base, p_prop);
         assert_ne!(p_base, p_parent);
     }
