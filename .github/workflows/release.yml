@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to verify and attest (e.g. v0.2.0)"
+        description: "Existing release tag to verify and attest (e.g. v0.3.0)"
         required: true
-        default: "v0.2.0"
+        default: "v0.3.0"
 
 concurrency:
   group: release-${{ inputs.tag || github.ref }}
@@ -41,6 +41,27 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Install cargo-deny and cargo-llvm-cov (SHA-256 verified)
+        env:
+          CARGO_DENY_VERSION: 0.22.3
+          CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+          CARGO_LLVM_COV_VERSION: v0.9.4
+          CARGO_LLVM_COV_SHA256: d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482
+        run: |
+          install -d "${RUNNER_TEMP}/bin"
+          deny_archive="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${deny_archive}" \
+            -o "${RUNNER_TEMP}/${deny_archive}"
+          echo "${CARGO_DENY_SHA256}  ${RUNNER_TEMP}/${deny_archive}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${deny_archive}" -C "${RUNNER_TEMP}"
+          install -m 0755 "${RUNNER_TEMP}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny" "${RUNNER_TEMP}/bin/cargo-deny"
+          cov_archive="cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/taiki-e/cargo-llvm-cov/releases/download/${CARGO_LLVM_COV_VERSION}/${cov_archive}" \
+            -o "${RUNNER_TEMP}/${cov_archive}"
+          echo "${CARGO_LLVM_COV_SHA256}  ${RUNNER_TEMP}/${cov_archive}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${cov_archive}" -C "${RUNNER_TEMP}/bin"
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
 
       - name: Install Uirapia v0.3.0 (SHA-256 verified)
         env:
@@ -176,6 +197,16 @@ jobs:
             echo "ERROR: SHA256SUMS.txt.sigstore.json is missing or empty; refusing to publish unsigned assets." >&2
             exit 1
           fi
+
+          # Self-verify keyless Fulcio/OIDC signature and SLSA Build Provenance before upload.
+          cosign verify-blob \
+            --bundle SHA256SUMS.txt.sigstore.json \
+            --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            SHA256SUMS.txt
+          for asset in boasaba-*; do
+            gh attestation verify "$asset" --repo "$GITHUB_REPOSITORY"
+          done
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" boasaba-* SHA256SUMS.txt SHA256SUMS.txt.sigstore.json --clobber

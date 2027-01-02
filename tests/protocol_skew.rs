@@ -254,6 +254,12 @@ impl StorageService for V020Node {
             images: self.images.lock().unwrap().values().cloned().collect(),
         }))
     }
+    async fn remove_image(
+        &self,
+        _: Request<quatiara::v0::RemoveImageRequest>,
+    ) -> Result<Response<quatiara::v0::RemoveImageResponse>, Status> {
+        Err(Status::unimplemented("RemoveImage requires v0.3.0"))
+    }
     async fn prune_images(
         &self,
         _: Request<PruneImagesRequest>,
@@ -507,14 +513,18 @@ async fn degrades_gracefully_against_v020_oquenad_endpoints() {
             .len(),
         1
     );
-    img.remove_image(RemoveImageRequest {
-        image: Some(ImageSpec {
-            image: "registry.internal/v020:1".to_owned(),
-            ..Default::default()
-        }),
-    })
-    .await
-    .unwrap();
+    let rm_err = img
+        .remove_image(RemoveImageRequest {
+            image: Some(ImageSpec {
+                image: "registry.internal/v020:1".to_owned(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(rm_err.code(), Code::Unimplemented);
+    assert!(rm_err.message().contains("RemoveImage"));
+    assert!(rm_err.message().contains("v0.3.0"));
 
     let pod_id = rt
         .run_pod_sandbox(RunPodSandboxRequest {

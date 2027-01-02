@@ -64,6 +64,9 @@ pub struct ExternalMount {
     pub read_only: bool,
     /// Enable `virtio-fs` DAX for read-only shared trees inside MicroVMs.
     pub virtio_fs_dax: bool,
+    /// Translated `ibitus.v0.MountPropagation` enum value (`0=Unspecified`, `1=Private`, `2=Rslave`, `3=Rshared`).
+    #[serde(default)]
+    pub propagation: i32,
 }
 
 /// External pod sandbox or task-group allocation descriptor.
@@ -269,6 +272,7 @@ pub fn canonical_cotis_spec_trust_payload(
         push_len_prefixed(&mut payload, mount.destination.as_bytes())?;
         payload.push(u8::from(mount.read_only));
         payload.push(u8::from(mount.virtio_fs_dax));
+        payload.extend_from_slice(&mount.propagation.to_le_bytes());
     }
 
     payload.extend_from_slice(&limits.memory_max_bytes.to_le_bytes());
@@ -278,6 +282,7 @@ pub fn canonical_cotis_spec_trust_payload(
     payload.extend_from_slice(&limits.io_weight.to_le_bytes());
     payload.push(u8::from(spec.requires_io_uring));
     payload.extend_from_slice(&spec.disk_cache_mode.to_le_bytes());
+    push_len_prefixed(&mut payload, spec.parent_cotis_id.as_bytes())?;
     Ok(payload)
 }
 
@@ -307,7 +312,7 @@ pub fn canonical_trust_payload(
             destination: m.destination.clone(),
             read_only: m.read_only,
             virtio_fs_dax: m.virtio_fs_dax,
-            propagation: 0,
+            propagation: m.propagation,
         })
         .collect();
     let spec = CotisSpec {
@@ -488,6 +493,25 @@ impl TrustedWorkloadVerifier {
         req: &ExternalSandboxRequest,
         now_unix_ms: u64,
     ) -> Result<(VerifiedTrustProof, Vec<u8>), BridgeError> {
+        self.verify_and_extract_with_parent_at(req, "", now_unix_ms)
+    }
+
+    /// Same as [`Self::verify_and_extract_at`], binding `parent_cotis_id` into the signed payload.
+    pub fn verify_and_extract_with_parent(
+        &self,
+        req: &ExternalSandboxRequest,
+        parent_cotis_id: &str,
+    ) -> Result<(VerifiedTrustProof, Vec<u8>), BridgeError> {
+        self.verify_and_extract_with_parent_at(req, parent_cotis_id, current_unix_ms()?)
+    }
+
+    /// Verifies `req.trust_attestation_b64` binding `parent_cotis_id` against `now_unix_ms`.
+    pub fn verify_and_extract_with_parent_at(
+        &self,
+        req: &ExternalSandboxRequest,
+        parent_cotis_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<(VerifiedTrustProof, Vec<u8>), BridgeError> {
         if !is_digest_pinned_image_ref(&req.image_ref) {
             return Err(BridgeError::InvalidTrustAttestation(
                 "trusted_workload image_ref must be pinned with @sha256:<64-hex>".to_owned(),
@@ -595,14 +619,53 @@ impl TrustedWorkloadVerifier {
                 sig_bytes.len()
             )));
         }
-        let payload = canonical_trust_payload(
-            req,
-            &envelope.kid,
-            &envelope.scope,
-            envelope.issued_unix_ms,
-            envelope.expires_unix_ms,
-            &envelope.nonce,
-        )?;
+        let payload = {
+            let mapped = TierMapper::map_verified(&req.runtime, Some(&VerifiedTrustProof::new()))?;
+            let workload_spiffe_id = match req.workload_spiffe_uri.as_deref() {
+                Some(uri) => Some(SpiffeId::parse(uri)?.to_proto()),
+                None => None,
+            };
+            let mounts = req
+                .mounts
+                .iter()
+                .map(|m| PrivateMount {
+                    source: m.source.clone(),
+                    destination: m.destination.clone(),
+                    read_only: m.read_only,
+                    virtio_fs_dax: m.virtio_fs_dax,
+                    propagation: m.propagation,
+                })
+                .collect();
+            let spec = CotisSpec {
+                cotis_id: req.sandbox_id.clone(),
+                tier: mapped.tier as i32,
+                image_ref: req.image_ref.clone(),
+                command: req.command.clone(),
+                env: req.env.clone(),
+                limits: Some(ResourceLimits {
+                    memory_max_bytes: req.runtime.memory_max_bytes,
+                    cpu_quota_micros: mapped.cpu_quota_micros,
+                    cpu_period_micros: mapped.cpu_period_micros,
+                    pids_max: req.runtime.pids_max,
+                    io_weight: u64::from(mapped.io_weight),
+                }),
+                mounts,
+                trusted_workload: req.runtime.trusted_workload,
+                requires_io_uring: req.runtime.requires_io_uring,
+                disk_cache_mode: mapped.disk_cache_mode as i32,
+                workload_spiffe_id,
+                trust_attestation: Vec::new(),
+                parent_cotis_id: parent_cotis_id.to_owned(),
+            };
+            canonical_cotis_spec_trust_payload(
+                &spec,
+                &envelope.kid,
+                &envelope.scope,
+                envelope.issued_unix_ms,
+                envelope.expires_unix_ms,
+                &envelope.nonce,
+            )?
+        };
         UnparsedPublicKey::new(&ED25519, public_key)
             .verify(&payload, &sig_bytes)
             .map_err(|_| {
@@ -879,7 +942,8 @@ fn is_valid_sandbox_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-fn validate_image_ref(image_ref: &str) -> Result<(), BridgeError> {
+/// Validates a workload container image reference length, traversal, and character constraints.
+pub fn validate_image_ref(image_ref: &str) -> Result<(), BridgeError> {
     if image_ref.len() > MAX_IMAGE_REF_BYTES
         || image_ref
             .chars()
@@ -907,12 +971,21 @@ fn validate_env(env: &HashMap<String, String>) -> Result<(), BridgeError> {
     )
 }
 
-impl OrchestratorBridge for DefaultCriTranslator {
-    fn translate_allocate(
+impl DefaultCriTranslator {
+    /// Translates `req` into [`AllocateCotisRequest`], binding `parent_cotis_id` before verifying
+    /// any Tier-1 Ed25519 trust attestation envelope.
+    pub fn translate_allocate_with_parent(
         &self,
         req: &ExternalSandboxRequest,
+        parent_cotis_id: &str,
     ) -> Result<AllocateCotisRequest, BridgeError> {
         validate_sandbox_id(&req.sandbox_id)?;
+        if !parent_cotis_id.is_empty() {
+            validate_sandbox_id(parent_cotis_id)?;
+            if req.sandbox_id == parent_cotis_id {
+                return Err(BridgeError::InvalidSandboxId(parent_cotis_id.to_owned()));
+            }
+        }
         if req.image_ref.trim().is_empty() {
             return Err(BridgeError::MissingIdentifier);
         }
@@ -944,7 +1017,8 @@ impl OrchestratorBridge for DefaultCriTranslator {
             let Some(verifier) = &self.trust_verifier else {
                 return Err(BridgeError::Mapper(MapperError::UnverifiedTrustedWorkload));
             };
-            let (proof, env_json) = verifier.verify_and_extract(req)?;
+            let (proof, env_json) =
+                verifier.verify_and_extract_with_parent(req, parent_cotis_id)?;
             (Some(proof), env_json)
         } else {
             (None, Vec::new())
@@ -964,7 +1038,7 @@ impl OrchestratorBridge for DefaultCriTranslator {
                 destination: mount.destination.clone(),
                 read_only: mount.read_only,
                 virtio_fs_dax: mount.virtio_fs_dax,
-                propagation: 0,
+                propagation: mount.propagation,
             })
             .collect();
         validate_private_mounts(&mounts, is_microvm).map_err(|err| match err {
@@ -992,9 +1066,18 @@ impl OrchestratorBridge for DefaultCriTranslator {
                 disk_cache_mode: mapped.disk_cache_mode as i32,
                 workload_spiffe_id,
                 trust_attestation,
-                parent_cotis_id: String::new(),
+                parent_cotis_id: parent_cotis_id.to_owned(),
             }),
         })
+    }
+}
+
+impl OrchestratorBridge for DefaultCriTranslator {
+    fn translate_allocate(
+        &self,
+        req: &ExternalSandboxRequest,
+    ) -> Result<AllocateCotisRequest, BridgeError> {
+        self.translate_allocate_with_parent(req, "")
     }
 }
 
@@ -1034,12 +1117,14 @@ mod tests {
                     destination: "/usr".to_owned(),
                     read_only: true,
                     virtio_fs_dax: true,
+                    propagation: 0,
                 },
                 ExternalMount {
                     source: "/var/lib/ibitus/volumes/pg-data".to_owned(),
                     destination: "/var/lib/pg/data".to_owned(),
                     read_only: false,
                     virtio_fs_dax: false,
+                    propagation: 0,
                 },
             ],
             trust_attestation_b64: None,
@@ -1068,6 +1153,7 @@ mod tests {
             destination: "/var/lib/pg/team data".to_owned(),
             read_only: true,
             virtio_fs_dax: false,
+            propagation: 0,
         }];
         assert!(translator.translate_allocate(&with_space).is_ok());
 
@@ -1075,6 +1161,29 @@ mod tests {
         let mut sha_cmd = sample_microvm_request();
         sha_cmd.command = vec!["/usr/bin/sha256sum".to_owned()];
         assert!(translator.translate_allocate(&sha_cmd).is_ok());
+
+        // canonical_cotis_spec_trust_payload MUST bind mount.propagation and parent_cotis_id.
+        let base_spec = translator
+            .translate_allocate(&sample_microvm_request())
+            .unwrap()
+            .spec
+            .unwrap();
+        let mut prop_spec = base_spec.clone();
+        prop_spec.mounts[0].propagation = 2;
+        let mut parent_spec = base_spec.clone();
+        parent_spec.parent_cotis_id = "parent-pod-01".to_owned();
+        let test_nonce = generate_nonce_hex().unwrap();
+        let p_base =
+            canonical_cotis_spec_trust_payload(&base_spec, "k1", "s1", 10, 20, &test_nonce)
+                .unwrap();
+        let p_prop =
+            canonical_cotis_spec_trust_payload(&prop_spec, "k1", "s1", 10, 20, &test_nonce)
+                .unwrap();
+        let p_parent =
+            canonical_cotis_spec_trust_payload(&parent_spec, "k1", "s1", 10, 20, &test_nonce)
+                .unwrap();
+        assert_ne!(p_base, p_prop);
+        assert_ne!(p_base, p_parent);
     }
 
     #[test]
@@ -1131,6 +1240,7 @@ mod tests {
                 destination: "/opt/probe".to_owned(),
                 read_only: true,
                 virtio_fs_dax: false,
+                propagation: 0,
             }],
             trust_attestation_b64: None,
         };
@@ -1585,6 +1695,7 @@ mod tests {
                 destination: bad_mount.1.to_owned(),
                 read_only: true,
                 virtio_fs_dax: false,
+                propagation: 0,
             }];
             assert!(
                 matches!(
@@ -1605,6 +1716,7 @@ mod tests {
                 destination: "/opt/data".to_owned(),
                 read_only: false,
                 virtio_fs_dax: false,
+                propagation: 0,
             }];
             assert!(matches!(
                 translator.translate_allocate(&r),
@@ -1620,12 +1732,14 @@ mod tests {
                 destination: "/var/lib/dup".to_owned(),
                 read_only: true,
                 virtio_fs_dax: false,
+                propagation: 0,
             },
             ExternalMount {
                 source: "/var/lib/ibitus/volumes/b".to_owned(),
                 destination: "/var/lib/dup".to_owned(),
                 read_only: true,
                 virtio_fs_dax: false,
+                propagation: 0,
             },
         ];
         assert!(matches!(
@@ -1640,6 +1754,7 @@ mod tests {
             destination: "/var/lib/pg/data".to_owned(),
             read_only: false,
             virtio_fs_dax: true,
+            propagation: 0,
         }];
         assert!(matches!(
             translator.translate_allocate(&rw_dax),
@@ -1654,6 +1769,7 @@ mod tests {
             destination: "/opt/wasi".to_owned(),
             read_only: true,
             virtio_fs_dax: true,
+            propagation: 0,
         }];
         assert!(matches!(
             translator.translate_allocate(&wasi_dax),

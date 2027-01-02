@@ -248,6 +248,7 @@ fuzz_target!(|data: &[u8]| {
                     destination: m.destination,
                     read_only: m.read_only,
                     virtio_fs_dax: m.virtio_fs_dax,
+                    propagation: 0,
                 })
                 .collect(),
             trust_attestation_b64: input.trust_attestation_b64,

@@ -15,7 +15,7 @@ use quatiara::v0::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
@@ -26,6 +26,9 @@ use crate::cri_v1::skew::{MIN_V030_NODE_VERSION, is_v020_unimplemented};
 pub const STREAM_TOKEN_TTL: Duration = Duration::from_secs(60);
 /// Hard cap on unexpired streaming tokens held concurrently.
 pub const MAX_STREAM_TOKENS: usize = 256;
+/// Maximum concurrent HTTP/1.1 connections served by the loopback streaming bridge.
+pub const MAX_CONCURRENT_STREAMS: usize = 64;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 const MAX_HTTP_REQ_BYTES: usize = 16 * 1024;
 const MAX_STREAM_BODY_BYTES: usize = 1024 * 1024;
@@ -211,17 +214,36 @@ pub async fn spawn_streaming_server(
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS));
     let handle = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = &mut stop_rx => break,
                 accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else {
-                        break;
+                    let (stream, _) = match accepted {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "CRI streaming accept error; backing off");
+                            tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                            continue;
+                        }
+                    };
+                    let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                        let mut s = stream;
+                        let _ = write_response(
+                            &mut s,
+                            503,
+                            "Service Unavailable",
+                            b"streaming bridge concurrency limit reached",
+                            None,
+                        )
+                        .await;
+                        continue;
                     };
                     let reg = Arc::clone(&registry);
                     let ch = cotis_channel.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let _ = handle_http_connection(stream, reg, ch).await;
                     });
                 }
@@ -364,19 +386,48 @@ async fn dispatch_exec_stream(
         }
     };
     let mut body = Vec::new();
-    let mut exit_code = 0i32;
-    while let Ok(Some(msg)) = out.message().await {
-        match msg.frame {
-            Some(exec_cotis_output::Frame::Stdout(chunk))
-            | Some(exec_cotis_output::Frame::Stderr(chunk)) => {
-                let rem = MAX_STREAM_BODY_BYTES.saturating_sub(body.len());
-                body.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+    let mut exit_code: Option<i32> = None;
+    loop {
+        match out.message().await {
+            Ok(Some(msg)) => match msg.frame {
+                Some(exec_cotis_output::Frame::Stdout(chunk))
+                | Some(exec_cotis_output::Frame::Stderr(chunk)) => {
+                    let rem = MAX_STREAM_BODY_BYTES.saturating_sub(body.len());
+                    body.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+                }
+                Some(exec_cotis_output::Frame::ExitCode(code)) => exit_code = Some(code),
+                Some(exec_cotis_output::Frame::AuditEventId(_)) | None => {}
+            },
+            Ok(None) => break,
+            Err(status) if is_v020_unimplemented(&status) => {
+                let msg = format!(
+                    "ExecCotis unsupported by remote node (requires IbitusOS >= {MIN_V030_NODE_VERSION})"
+                );
+                return write_response(stream, 501, "Not Implemented", msg.as_bytes(), None).await;
             }
-            Some(exec_cotis_output::Frame::ExitCode(code)) => exit_code = code,
-            Some(exec_cotis_output::Frame::AuditEventId(_)) | None => {}
+            Err(status) => {
+                return write_response(
+                    stream,
+                    502,
+                    "Bad Gateway",
+                    status.message().as_bytes(),
+                    None,
+                )
+                .await;
+            }
         }
     }
-    let exit_hdr = exit_code.to_string();
+    let Some(code) = exit_code else {
+        return write_response(
+            stream,
+            502,
+            "Bad Gateway",
+            b"exec stream ended without ExitCode frame",
+            None,
+        )
+        .await;
+    };
+    let exit_hdr = code.to_string();
     write_response(
         stream,
         200,
@@ -427,16 +478,35 @@ async fn dispatch_attach_stream(
         }
     };
     let mut body = Vec::new();
-    while let Ok(Some(msg)) = out.message().await {
-        match msg.frame {
-            Some(attach_cotis_output::Frame::Stdout(chunk))
-            | Some(attach_cotis_output::Frame::Stderr(chunk)) => {
-                let rem = MAX_STREAM_BODY_BYTES.saturating_sub(body.len());
-                body.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+    loop {
+        match out.message().await {
+            Ok(Some(msg)) => match msg.frame {
+                Some(attach_cotis_output::Frame::Stdout(chunk))
+                | Some(attach_cotis_output::Frame::Stderr(chunk)) => {
+                    let rem = MAX_STREAM_BODY_BYTES.saturating_sub(body.len());
+                    body.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+                }
+                Some(attach_cotis_output::Frame::ExitCode(_))
+                | Some(attach_cotis_output::Frame::AuditEventId(_))
+                | None => {}
+            },
+            Ok(None) => break,
+            Err(status) if is_v020_unimplemented(&status) => {
+                let msg = format!(
+                    "AttachCotis unsupported by remote node (requires IbitusOS >= {MIN_V030_NODE_VERSION})"
+                );
+                return write_response(stream, 501, "Not Implemented", msg.as_bytes(), None).await;
             }
-            Some(attach_cotis_output::Frame::ExitCode(_))
-            | Some(attach_cotis_output::Frame::AuditEventId(_))
-            | None => {}
+            Err(status) => {
+                return write_response(
+                    stream,
+                    502,
+                    "Bad Gateway",
+                    status.message().as_bytes(),
+                    None,
+                )
+                .await;
+            }
         }
     }
     write_response(stream, 200, "OK", &body, None).await
@@ -488,10 +558,31 @@ async fn dispatch_port_forward_stream(
         }
     };
     let mut body = Vec::new();
-    while let Ok(Some(msg)) = out.message().await {
-        if let Some(port_forward_cotis_output::Frame::Data(chunk)) = msg.frame {
-            let rem = MAX_STREAM_BODY_BYTES.saturating_sub(body.len());
-            body.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+    loop {
+        match out.message().await {
+            Ok(Some(msg)) => {
+                if let Some(port_forward_cotis_output::Frame::Data(chunk)) = msg.frame {
+                    let rem = MAX_STREAM_BODY_BYTES.saturating_sub(body.len());
+                    body.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+                }
+            }
+            Ok(None) => break,
+            Err(status) if is_v020_unimplemented(&status) => {
+                let msg = format!(
+                    "PortForwardCotis unsupported by remote node (requires IbitusOS >= {MIN_V030_NODE_VERSION})"
+                );
+                return write_response(stream, 501, "Not Implemented", msg.as_bytes(), None).await;
+            }
+            Err(status) => {
+                return write_response(
+                    stream,
+                    502,
+                    "Bad Gateway",
+                    status.message().as_bytes(),
+                    None,
+                )
+                .await;
+            }
         }
     }
     write_response(stream, 200, "OK", &body, None).await
