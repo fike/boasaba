@@ -14,16 +14,53 @@
 
 In strict compliance with [`ADR-0001`](https://github.com/fike/quatiara/blob/main/docs/adr/ADR-0001-hybrid-four-repo-topology.md), `boasaba` depends on [`quatiara`](https://github.com/fike/quatiara) (the shared contracts and Cedar policy library, pinned at `v0.2.0`) alongside standard Rust transport/crypto libraries (`aws-lc-rs`, `rustls`, `tonic`, `serde`, `serde_json`, `thiserror`, `base64`)—and **never** imports or links [`ibitus-os`](https://github.com/fike/ibitus-os) internals. IbitusOS nodes remain sovereign over local resources without learning cluster-scheduler schemas.
 
-> **Current Implementation Scope (`v0.2.0`):** `boasaba` is a **Rust library crate** (no daemon binary) speaking `ibitus.v0.CotisService` (`quatiara::v0`) over PQ-TLS 1.3 mTLS (`93.43%` line coverage, `181/221` mutants caught):
-> - **Included:** Fail-closed `TierMapper`, `DefaultCriTranslator` (`OrchestratorBridge` trait, Ed25519 `trust_attestation`, `quatiara::validation` parity), LibFuzzer target, and `BoasabaClient` (`src/client.rs`).
-> - **Planned (Phase 3):** Tier 2 MicroVMs and Tier 3 WASI 0.3 execution inside `ocad`.
+> **Current Implementation Scope (`v0.3.0` verified on `main`, pre-tag):** `boasaba` ships **both** a **Rust library crate** and the **`boasaba-cri` Kubernetes CRI v1 UDS daemon** (`src/bin/boasaba-cri.rs`) speaking `ibitus.v0` (`quatiara::v0`) over PQ-TLS 1.3 mTLS (`87.59%` line coverage, `31/0` `tier_mapper.rs`/`skew.rs` mutants caught):
+> - **Included:** Fail-closed `TierMapper`, `DefaultCriTranslator` (`OrchestratorBridge` trait, Ed25519 `trust_attestation`, `quatiara::validation` parity), LibFuzzer target, `BoasabaClient` (`src/client.rs`), and **`boasaba-cri`** (CRI v1 `RuntimeService` + `ImageService` over hardened `SO_PEERCRED` UDS, loopback streaming bridge for `exec`/`attach`/`port-forward`, `cri-state.json` restart persistence, hot-reload SVID/CA, reconnect on `oquenad` restart, mandatory SHA-256 digest in `PullImage`, dedicated `StorageService.RemoveImage`, and `v0.2.0 <-> v0.3.0` protocol skew handling).
+> - **Planned (`v0.4.0+` / Phase 3):** Tier 2 MicroVMs and Tier 3 WASI 0.3 execution inside `ocad`, `boasaba-capi`, and full Sonobuoy conformance.
 
 ### `boasaba` vs. `ibctl` — When to Choose Which
 
 | Need | Use | Why |
 | :--- | :--- | :--- |
-| Automated scheduler integration (Kubernetes CRI / Nomad) | **`boasaba`** (Rust crate) | Embeds fail-closed `TierMapper`, `OrchestratorBridge`, and `BoasabaClient` inside your controller |
+| Automated scheduler integration (Kubernetes CRI / Nomad) | **`boasaba` / `boasaba-cri`** | Library crate (`TierMapper`, `OrchestratorBridge`, `BoasabaClient`) plus CRI v1 UDS daemon speaking least-privilege Cedar role `orchestrator` |
 | Human Day-2 ops, OTA, doctor, networking, attestation, Debug PTY | **`ibctl`** (CLI binary) | Covers all 7 `ibitus.v0` services, contexts, `--nodes` fan-out, and interactive PTYs |
+
+### Running `boasaba-cri` (Kubernetes CRI v1 UDS Daemon)
+
+`boasaba-cri` listens on a hardened UNIX Domain Socket (`SO_PEERCRED` enforced via `--allowed-peer-uid`), connects to `oquenad` over PQ-TLS 1.3 mTLS with automatic SVID/CA hot-reload and reconnect, and exposes a loopback-only streaming bridge for `exec`, `attach`, and `port-forward`.
+
+```bash
+boasaba-cri \
+  --endpoint https://127.0.0.1:7443 \
+  --sni localhost \
+  --ca-cert /path/to/ca.pem \
+  --client-cert /path/to/orchestrator.pem \
+  --client-key /path/to/orchestrator.key \
+  --trust-domain ibitus.internal \
+  --listen /run/boasaba/cri.sock \
+  --streaming-addr 127.0.0.1:0 \
+  --state-dir /var/lib/boasaba \
+  --allowed-peer-uid 1000
+```
+
+| Flag | Default | Purpose |
+| :--- | :--- | :--- |
+| `--endpoint <URL>` | *(required)* | `oquenad` PQ-TLS 1.3 mTLS endpoint (`https://host:port` or `unix:///...`) |
+| `--ca-cert`, `--client-cert`, `--client-key` | *(required)* | PEM files for mTLS (reloaded automatically on rotation) |
+| `--trust-domain <DOMAIN>` | *(required)* | Expected SPIFFE trust domain |
+| `--listen <PATH\|unix://PATH>` | `/run/boasaba/cri.sock` | CRI v1 UDS socket path |
+| `--sni <HOST>` / `--spiffe-only` | *(none)* / `false` | Optional SNI override or pure-SPIFFE peer verification (no DNS/IP SAN) |
+| `--trust-anchor <KID=BASE64_32B_KEY>` | *(repeatable)* | Ed25519 trust anchor for Tier 1 `trust_attestation` envelopes |
+| `--default-runtime-handler <HANDLER>` | `ibitus-firecracker` | Default `RuntimeClass` when omitted by kubelet |
+| `--streaming-addr <LOOPBACK:PORT>` | `127.0.0.1:0` | Loopback-only HTTP streaming bridge (`exec`/`attach`/`port-forward`); real stream errors propagate (never silent `200 OK`) |
+| `--state-dir <DIR>` | *(none)* | Absolute directory persisting `cri-state.json` across restarts (rejects symlinks) |
+| `--allowed-peer-uid <UID>` | *(process UID / 0)* | Enforces kernel `SO_PEERCRED` UID authorization on the CRI UDS |
+
+**Key security & compatibility guarantees:**
+- **`PullImage` fails closed without a SHA-256 digest:** unpinned image references (such as `:latest` without `@sha256:...`) are rejected cleanly with `InvalidArgument`; valid digests are forwarded without duplicating `sha256:`.
+- **`RemoveImage` uses `StorageService.RemoveImage`:** never triggers a destructive global prune.
+- **`v0.2.0 <-> v0.3.0` protocol skew:** returns actionable `Unimplemented` diagnostics when optional `v0.3.0` RPCs (`ListCotisStats`, etc.) hit an `oquenad v0.2.0` peer.
+- **Live `critest v1.32.0`:** `2/2` non-pull `Runtime info` conformance tests PASS against live `oquenad`/`ocad`/`pisasud`; unpinned `Image Manager` specs are intentionally rejected by the mandatory SHA-256 digest invariant.
 
 ### Minimal Rust Quickstart (`BoasabaClient`)
 
@@ -98,8 +135,8 @@ Additionally, `DefaultCriTranslator::translate_allocate` **fails closed** (`Brid
 
 ## Verification & Quality Gates
 
-- **Statement coverage:** `93.43%` lines across `tier_mapper.rs`, `cri.rs`, and `client.rs` (`cargo-llvm-cov`)
-- **Mutation testing:** `181/221` mutants caught in `v0.2.0` (`cargo mutants --in-place --no-shuffle --timeout 30`)
+- **Statement coverage:** `87.59%` lines (`83.40%` regions, `78.34%` functions) across library, `boasaba-cri`, and `cri_v1` conformance tests (`cargo-llvm-cov`)
+- **Mutation testing:** `tier_mapper.rs` + `cri_v1/skew.rs`: `31/0` viable caught (`100%`)
 - **AppSec scan:** `0` findings (`uirapia scan .`)
 
 ```bash
