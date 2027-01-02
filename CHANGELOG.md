@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-02
+
+### Added
+
+- **`boasaba-cri` Kubernetes CRI v1 Daemon & Skew Handling (`#42`)**: Added standalone `boasaba-cri` UDS daemon (`src/bin/boasaba-cri.rs`) bridging CRI v1 `RuntimeService`/`ImageService` plus loopback streaming to `oquenad`, and added `v0.2.0 <-> v0.3.0` `ibitus.v0` protocol skew handling.
+- **Pinned `quatiara v0.3.0`**: Updated `quatiara` dependency pin to `tag = "v0.3.0"` across `Cargo.toml` and lockfiles.
+
+### Fixed
+
+- **Trust Attestation Replay, SPIFFE Parity & Mutation Closure (`#38`)**: Hardened trust attestation replay/SPIFFE parity checks, closed mutation gaps, and enforced reproducible releases.
+- **Wave 8H CRI & Transport Hardening (`#49`)**: Hardened `PullImage`, `RemoveImage`, attestation verification, TLS reload, and streaming boundaries.
+- **Release Workflow Coverage Component**: Added `components: llvm-tools-preview` and `chmod 0755` for `cargo-llvm-cov` in `.github/workflows/release.yml`.
+
+### Changed
+
+- **Unified 4-Repo Scripts, Sumex CI & Release Gates (`#43`, `#44`, `#45`, `#50`)**: Unified shared verification/packaging scripts, Sumex pipeline, and release workflow parity across all 4 repositories.
+- **Dependency Refreshes & Documentation (`#33`, `#34`, `#35`, `#41`, `#46`, `#51`)**: Refreshed root and `fuzz/Cargo.lock` dependencies and updated `README.md` with `boasaba-cri` usage and architecture diagrams for `v0.3.0`.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added
