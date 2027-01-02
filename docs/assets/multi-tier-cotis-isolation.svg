@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 520" width="1120" height="520" role="img" aria-labelledby="multi-tier-title multi-tier-desc">
   <!-- SPDX-License-Identifier: Apache-2.0 -->
   <title id="multi-tier-title">Fail-Closed Multi-Tier Workload Isolation (Cotis Tiers)</title>
-  <desc id="multi-tier-desc">Admission gate combining boasaba TierMapper, ocad policy, shared quatiara validation, Ed25519 trust_attestation v2 verification, and env denylist routes requests fail-closed across Tier 1 OCI (active v0.2.0 with 51-syscall seccomp-BPF and Debug PTY pivot_root) and planned Phase 3 Firecracker, Cloud Hypervisor, and WASI 0.3 tiers.</desc>
+  <desc id="multi-tier-desc">Admission gate combining boasaba TierMapper, ocad policy, shared quatiara validation, Ed25519 trust_attestation v2 verification, and env denylist routes requests fail-closed across Tier 1 OCI (active v0.3.0 with default-deny seccomp-BPF, Landlock W^X, and Debug PTY pivot_root) and planned Phase 3 Firecracker, Cloud Hypervisor, and WASI 0.3 tiers.</desc>
   <style>
     :root {
       --bg: #f4f3ef;
@@ -122,7 +122,7 @@
   <text x="22" y="26" class="title">Fail-Closed Multi-Tier Workload Isolation (Cotis Tiers)</text>
   <text x="22" y="44" class="subtitle">Workloads never silently downgrade — every request is verified and routed to its exact kernel or hardware boundary</text>
   <rect x="986.4" y="19" width="109.6" height="20" class="pill-bg-wash"/>
-  <text x="1041.2" y="32" text-anchor="middle" class="pill-txt-acc">v0.2.0 + PH. 3</text>
+  <text x="1041.2" y="32" text-anchor="middle" class="pill-txt-acc">v0.3.0 + PH. 3</text>
   <rect x="24" y="72" width="354" height="400" class="band"/>
   <rect x="25" y="73" width="352" height="398" class="band-grid"/>
   <text x="38" y="90" class="sec">FAIL-CLOSED ADMISSION GATE · ZERO DOWNGRADE</text>
@@ -167,13 +167,13 @@
   <rect x="438" y="102" width="3" height="168" class="stripe-accent"/>
   <g transform="translate(450,111)" class="ic"><path d="M7 1.5L12.5 4.5v5L7 12.5 1.5 9.5v-5L7 1.5z"/><path d="M1.5 4.5L7 7.5l5.5-3M7 7.5v5"/></g>
   <rect x="656.9" y="111.0" width="86.1" height="15" class="pill-bg-wash"/>
-  <text x="699.9" y="121.6" text-anchor="middle" class="pill-txt-acc">ACTIVE v0.2.0</text>
+  <text x="699.9" y="121.6" text-anchor="middle" class="pill-txt-acc">ACTIVE v0.3.0</text>
   <text x="470" y="124" class="ct-sm">Tier 1 · OCI Cotis</text>
   <text x="450" y="137.5" class="role">Trusted first-party only</text>
   <line x1="450" y1="143.5" x2="740" y2="143.5" class="rule"/>
   <text x="450" y="157.0" class="body">2-stage self-re-exec trampoline (#![forbid(unsafe)])</text>
   <text x="450" y="172.5" class="body">6 NS + pivot_root + non-zero UID/GID drop</text>
-  <text x="450" y="188.0" class="mono-acc">51-syscall seccomp-BPF + clone/x32 block</text>
+  <text x="450" y="188.0" class="mono-acc">Default-deny seccomp-BPF + Landlock W^X</text>
   <text x="450" y="203.5" class="body">ibitus-cotis-probe verified live in Dogfood</text>
   <text x="450" y="219.0" class="mono">Interactive Debug PTY (pivot_root) · youki Ph. 3</text>
   <rect x="766" y="102" width="314" height="168" class="card-planned"/>
@@ -217,7 +217,7 @@
   <line x1="1.5" y1="485" x2="1118.5" y2="485" class="rule"/>
   <rect x="22" y="496" width="14" height="10" class="card-accent"/>
   <rect x="22" y="496" width="3" height="10" class="stripe-accent"/>
-  <text x="43" y="505" class="body">Shipped v0.2.0 · verified</text>
+  <text x="43" y="505" class="body">Shipped v0.3.0 · verified</text>
   <rect x="192" y="496" width="14" height="10" class="card-signal"/>
   <rect x="192" y="496" width="3" height="10" class="stripe-signal"/>
   <text x="213" y="505" class="body">PID 1 / security boundary / gate</text>
