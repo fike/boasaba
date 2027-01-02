@@ -1,24 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Kubernetes CRI v1 `RuntimeService` and `ImageService` adapters backed strictly by `quatiara::v0` (`#4`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::net::SocketAddr;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use prost::Message as _;
 use quatiara::v0::cotis_service_client::CotisServiceClient;
 use quatiara::v0::node_service_client::NodeServiceClient;
 use quatiara::v0::storage_service_client::StorageServiceClient;
 use quatiara::v0::{
-    AllocateCotisRequest, CotisState, CotisStats, GetCotisRequest, GetStatePartitionStatusRequest,
-    GetStorageDiskUsageRequest, ListCotesRequest, ListImagesRequest, PruneImagesRequest,
-    PullImageRequest, ResourceLimits, StartCotisRequest,
+    AllocateCotisRequest, CotisState, CotisStats, FreeCotisRequest, GetCotisRequest,
+    GetStatePartitionStatusRequest, GetStorageDiskUsageRequest, ListCotesRequest,
+    ListImagesRequest, PullImageRequest, ResourceLimits, StartCotisRequest,
 };
+use serde::{Deserialize, Serialize};
 use tonic::{Code, Request, Response, Status};
 
 use crate::client::{BoasabaClient, BoasabaClientError};
 use crate::cri::{
-    BridgeError, DefaultCriTranslator, ExternalMount, ExternalSandboxRequest, OrchestratorBridge,
+    BridgeError, DefaultCriTranslator, ExternalMount, ExternalSandboxRequest, validate_image_ref,
     validate_sandbox_id,
 };
 use crate::cri_v1::proto::{
@@ -58,22 +66,73 @@ const DEFAULT_SANDBOX_MEM_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_SANDBOX_PIDS: u32 = 32;
 const DEFAULT_CONTAINER_MEM_BYTES: u64 = 32 * 1024 * 1024;
 const DEFAULT_CONTAINER_PIDS: u32 = 16;
+const MAX_FORWARD_PORTS: usize = 32;
+const MAX_CRI_STATE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Translates a child container allocation request and attaches `parent_cotis_id` for Nested Cotes.
+/// Translates a child container allocation request and attaches `parent_cotis_id` before
+/// verifying any Tier-1 Ed25519 trust attestation envelope.
 pub fn translate_child_allocate(
     translator: &DefaultCriTranslator,
     req: &ExternalSandboxRequest,
     parent_cotis_id: &str,
 ) -> Result<AllocateCotisRequest, BridgeError> {
     validate_sandbox_id(parent_cotis_id)?;
-    if req.sandbox_id == parent_cotis_id {
-        return Err(BridgeError::InvalidSandboxId(parent_cotis_id.to_owned()));
+    translator.translate_allocate_with_parent(req, parent_cotis_id)
+}
+
+fn translate_cri_mount_propagation(raw: i32) -> Result<i32, Status> {
+    match raw {
+        x if x == crate::cri_v1::proto::MountPropagation::PropagationPrivate as i32 => {
+            Ok(quatiara::v0::MountPropagation::Private as i32)
+        }
+        x if x == crate::cri_v1::proto::MountPropagation::PropagationHostToContainer as i32 => {
+            Ok(quatiara::v0::MountPropagation::Rslave as i32)
+        }
+        x if x == crate::cri_v1::proto::MountPropagation::PropagationBidirectional as i32 => {
+            Ok(quatiara::v0::MountPropagation::Rshared as i32)
+        }
+        other => Err(Status::invalid_argument(format!(
+            "unsupported CRI MountPropagation value {other}"
+        ))),
     }
-    let mut alloc = translator.translate_allocate(req)?;
-    if let Some(ref mut spec) = alloc.spec {
-        spec.parent_cotis_id = parent_cotis_id.to_owned();
+}
+
+fn normalize_sha256_hex(raw: &str) -> &str {
+    raw.strip_prefix("sha256:").unwrap_or(raw)
+}
+
+fn format_repo_digest(image_ref: &str, digest_raw: &str) -> String {
+    let hex = normalize_sha256_hex(digest_raw.trim());
+    if hex.is_empty() {
+        return image_ref.to_owned();
     }
-    Ok(alloc)
+    let suffix = format!("@sha256:{hex}");
+    if let Some((base, _)) = image_ref.split_once("@sha256:") {
+        format!("{base}{suffix}")
+    } else {
+        format!("{image_ref}{suffix}")
+    }
+}
+
+fn extract_pinned_digest(image_ref: &str) -> Result<String, Status> {
+    validate_image_ref(image_ref).map_err(|e| Status::invalid_argument(e.to_string()))?;
+    if let Some((base, digest)) = image_ref.split_once("@sha256:") {
+        if base.trim().is_empty() || base.contains('@') {
+            return Err(Status::invalid_argument(format!(
+                "malformed pinned image_ref '{image_ref}'"
+            )));
+        }
+        quatiara::validation::validate_sha256_hex(digest).map_err(|e| {
+            Status::invalid_argument(format!("invalid pinned sha256 digest in image_ref: {e}"))
+        })?;
+        return Ok(digest.to_owned());
+    }
+    if image_ref.contains('@') {
+        return Err(Status::invalid_argument(format!(
+            "unsupported digest algorithm in image_ref '{image_ref}' (expected @sha256:<64-hex>)"
+        )));
+    }
+    Ok(String::new())
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +156,146 @@ struct ContainerMeta {
     created_at_ns: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSandboxMeta {
+    metadata_b64: Option<String>,
+    labels: HashMap<String, String>,
+    annotations: HashMap<String, String>,
+    runtime_handler: String,
+    created_at_ns: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedContainerMeta {
+    pod_sandbox_id: String,
+    metadata_b64: Option<String>,
+    labels: HashMap<String, String>,
+    annotations: HashMap<String, String>,
+    image_b64: Option<String>,
+    log_path: String,
+    mounts_b64: Vec<String>,
+    created_at_ns: i64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedCriState {
+    sandboxes: HashMap<String, PersistedSandboxMeta>,
+    containers: HashMap<String, PersistedContainerMeta>,
+    pod_cidr: String,
+}
+
+impl From<&SandboxMeta> for PersistedSandboxMeta {
+    fn from(m: &SandboxMeta) -> Self {
+        Self {
+            metadata_b64: m
+                .metadata
+                .as_ref()
+                .map(|v| STANDARD.encode(v.encode_to_vec())),
+            labels: m.labels.clone(),
+            annotations: m.annotations.clone(),
+            runtime_handler: m.runtime_handler.clone(),
+            created_at_ns: m.created_at_ns,
+        }
+    }
+}
+
+impl TryFrom<PersistedSandboxMeta> for SandboxMeta {
+    type Error = String;
+    fn try_from(p: PersistedSandboxMeta) -> Result<Self, Self::Error> {
+        let metadata = match p.metadata_b64 {
+            Some(b64) => {
+                let raw = STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("decode sandbox metadata b64: {e}"))?;
+                Some(
+                    PodSandboxMetadata::decode(raw.as_slice())
+                        .map_err(|e| format!("decode sandbox metadata proto: {e}"))?,
+                )
+            }
+            None => None,
+        };
+        Ok(Self {
+            metadata,
+            labels: p.labels,
+            annotations: p.annotations,
+            runtime_handler: p.runtime_handler,
+            created_at_ns: p.created_at_ns,
+        })
+    }
+}
+
+impl From<&ContainerMeta> for PersistedContainerMeta {
+    fn from(m: &ContainerMeta) -> Self {
+        Self {
+            pod_sandbox_id: m.pod_sandbox_id.clone(),
+            metadata_b64: m
+                .metadata
+                .as_ref()
+                .map(|v| STANDARD.encode(v.encode_to_vec())),
+            labels: m.labels.clone(),
+            annotations: m.annotations.clone(),
+            image_b64: m.image.as_ref().map(|v| STANDARD.encode(v.encode_to_vec())),
+            log_path: m.log_path.clone(),
+            mounts_b64: m
+                .mounts
+                .iter()
+                .map(|v| STANDARD.encode(v.encode_to_vec()))
+                .collect(),
+            created_at_ns: m.created_at_ns,
+        }
+    }
+}
+
+impl TryFrom<PersistedContainerMeta> for ContainerMeta {
+    type Error = String;
+    fn try_from(p: PersistedContainerMeta) -> Result<Self, Self::Error> {
+        let metadata = match p.metadata_b64 {
+            Some(b64) => {
+                let raw = STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("decode container metadata b64: {e}"))?;
+                Some(
+                    crate::cri_v1::proto::ContainerMetadata::decode(raw.as_slice())
+                        .map_err(|e| format!("decode container metadata proto: {e}"))?,
+                )
+            }
+            None => None,
+        };
+        let image = match p.image_b64 {
+            Some(b64) => {
+                let raw = STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("decode image spec b64: {e}"))?;
+                Some(
+                    ImageSpec::decode(raw.as_slice())
+                        .map_err(|e| format!("decode image spec proto: {e}"))?,
+                )
+            }
+            None => None,
+        };
+        let mut mounts = Vec::with_capacity(p.mounts_b64.len());
+        for b64 in p.mounts_b64 {
+            let raw = STANDARD
+                .decode(b64)
+                .map_err(|e| format!("decode mount b64: {e}"))?;
+            mounts.push(
+                crate::cri_v1::proto::Mount::decode(raw.as_slice())
+                    .map_err(|e| format!("decode mount proto: {e}"))?,
+            );
+        }
+        Ok(Self {
+            pod_sandbox_id: p.pod_sandbox_id,
+            metadata,
+            labels: p.labels,
+            annotations: p.annotations,
+            image,
+            log_path: p.log_path,
+            mounts,
+            created_at_ns: p.created_at_ns,
+        })
+    }
+}
+
 /// Shared state backing both [`BoasabaCriRuntimeService`] and [`BoasabaCriImageService`].
 #[derive(Clone)]
 pub struct BoasabaCriState {
@@ -107,6 +306,7 @@ pub struct BoasabaCriState {
     sandboxes: Arc<Mutex<HashMap<String, SandboxMeta>>>,
     containers: Arc<Mutex<HashMap<String, ContainerMeta>>>,
     pod_cidr: Arc<Mutex<String>>,
+    state_path: Option<PathBuf>,
 }
 
 impl BoasabaCriState {
@@ -126,6 +326,113 @@ impl BoasabaCriState {
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
             containers: Arc::new(Mutex::new(HashMap::new())),
             pod_cidr: Arc::new(Mutex::new(String::new())),
+            state_path: None,
+        }
+    }
+
+    /// Enables atomic `0600` metadata persistence at `path` and loads existing state if present.
+    pub fn with_state_path(mut self, path: PathBuf) -> Result<Self, String> {
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing symlink or non-file CRI state '{}'",
+                    path.display()
+                ));
+            }
+            if meta.len() > MAX_CRI_STATE_BYTES {
+                return Err(format!(
+                    "CRI state '{}' exceeds {MAX_CRI_STATE_BYTES} bytes",
+                    path.display()
+                ));
+            }
+            let raw =
+                fs::read(&path).map_err(|e| format!("read CRI state '{}': {e}", path.display()))?;
+            let persisted: PersistedCriState = serde_json::from_slice(&raw)
+                .map_err(|e| format!("parse CRI state '{}': {e}", path.display()))?;
+            let mut sb_map = HashMap::with_capacity(persisted.sandboxes.len());
+            for (k, v) in persisted.sandboxes {
+                sb_map.insert(k, SandboxMeta::try_from(v)?);
+            }
+            let mut c_map = HashMap::with_capacity(persisted.containers.len());
+            for (k, v) in persisted.containers {
+                c_map.insert(k, ContainerMeta::try_from(v)?);
+            }
+            if let Ok(mut g) = self.sandboxes.lock() {
+                *g = sb_map;
+            }
+            if let Ok(mut g) = self.containers.lock() {
+                *g = c_map;
+            }
+            if let Ok(mut g) = self.pod_cidr.lock() {
+                *g = persisted.pod_cidr;
+            }
+        }
+        self.state_path = Some(path);
+        Ok(self)
+    }
+
+    fn persist_state(&self) {
+        let Some(ref path) = self.state_path else {
+            return;
+        };
+        let persisted = {
+            let sandboxes = self
+                .sandboxes
+                .lock()
+                .map(|g| {
+                    g.iter()
+                        .map(|(k, v)| (k.clone(), PersistedSandboxMeta::from(v)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let containers = self
+                .containers
+                .lock()
+                .map(|g| {
+                    g.iter()
+                        .map(|(k, v)| (k.clone(), PersistedContainerMeta::from(v)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let pod_cidr = self.pod_cidr.lock().map(|g| g.clone()).unwrap_or_default();
+            PersistedCriState {
+                sandboxes,
+                containers,
+                pod_cidr,
+            }
+        };
+        let Ok(encoded) = serde_json::to_vec(&persisted) else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if !parent.as_os_str().is_empty() && fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let tmp_name = format!(
+            ".{}.{}.tmp",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("cri-state"),
+            std::process::id()
+        );
+        let tmp_path = parent.join(tmp_name);
+        let write_res = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .and_then(|mut f| {
+                f.write_all(&encoded)?;
+                f.sync_all()
+            });
+        if write_res.is_ok() {
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::rename(&tmp_path, path);
+        } else {
+            let _ = fs::remove_file(&tmp_path);
         }
     }
 
@@ -353,12 +660,24 @@ fn validate_forward_ports(raw_ports: &[i32]) -> Result<Vec<u16>, Status> {
     if raw_ports.is_empty() {
         return Err(Status::invalid_argument("at least one port is required"));
     }
+    if raw_ports.len() > MAX_FORWARD_PORTS {
+        return Err(Status::invalid_argument(format!(
+            "too many ports ({}, max {MAX_FORWARD_PORTS})",
+            raw_ports.len()
+        )));
+    }
+    let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(raw_ports.len());
     for p in raw_ports {
         let port = u16::try_from(*p)
             .ok()
             .filter(|v| *v > 0)
             .ok_or_else(|| Status::invalid_argument(format!("invalid port {p}")))?;
+        if !seen.insert(port) {
+            return Err(Status::invalid_argument(format!(
+                "duplicate forward port {port}"
+            )));
+        }
         out.push(port);
     }
     Ok(out)
@@ -457,6 +776,7 @@ impl RuntimeService for BoasabaCriRuntimeService {
                 },
             );
         }
+        self.state.persist_state();
         Ok(Response::new(RunPodSandboxResponse {
             pod_sandbox_id: sandbox_id,
         }))
@@ -467,6 +787,7 @@ impl RuntimeService for BoasabaCriRuntimeService {
         request: Request<StopPodSandboxRequest>,
     ) -> Result<Response<StopPodSandboxResponse>, Status> {
         let id = request.into_inner().pod_sandbox_id;
+        validate_sandbox_id(&id).map_err(|e| Status::invalid_argument(e.to_string()))?;
         match self.state.client.stop_pod_sandbox(&id, 5).await {
             Ok(_) => Ok(Response::new(StopPodSandboxResponse {})),
             Err(BoasabaClientError::Rpc(s)) if s.code() == Code::NotFound => {
@@ -481,6 +802,7 @@ impl RuntimeService for BoasabaCriRuntimeService {
         request: Request<RemovePodSandboxRequest>,
     ) -> Result<Response<RemovePodSandboxResponse>, Status> {
         let id = request.into_inner().pod_sandbox_id;
+        validate_sandbox_id(&id).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let _ = self.state.client.stop_pod_sandbox(&id, 1).await;
         match self.state.client.remove_pod_sandbox(&id).await {
             Ok(_) => {}
@@ -493,6 +815,7 @@ impl RuntimeService for BoasabaCriRuntimeService {
         if let Ok(mut cguard) = self.state.containers.lock() {
             cguard.retain(|_, meta| meta.pod_sandbox_id != id);
         }
+        self.state.persist_state();
         Ok(Response::new(RemovePodSandboxResponse {}))
     }
 
@@ -501,6 +824,7 @@ impl RuntimeService for BoasabaCriRuntimeService {
         request: Request<PodSandboxStatusRequest>,
     ) -> Result<Response<PodSandboxStatusResponse>, Status> {
         let id = request.into_inner().pod_sandbox_id;
+        validate_sandbox_id(&id).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let rec = self
             .state
             .client
@@ -600,6 +924,7 @@ impl RuntimeService for BoasabaCriRuntimeService {
     ) -> Result<Response<CreateContainerResponse>, Status> {
         let req = request.into_inner();
         let parent_id = req.pod_sandbox_id;
+        validate_sandbox_id(&parent_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let cfg = req
             .config
             .ok_or_else(|| Status::invalid_argument("CreateContainerRequest.config is required"))?;
@@ -631,16 +956,17 @@ impl RuntimeService for BoasabaCriRuntimeService {
             DEFAULT_CONTAINER_PIDS,
         );
         let trusted = matches!(parent_handler.as_str(), "ibitus-oci" | "youki");
-        let ext_mounts: Vec<ExternalMount> = cfg
-            .mounts
-            .iter()
-            .map(|m| ExternalMount {
+        let mut ext_mounts = Vec::with_capacity(cfg.mounts.len());
+        for m in &cfg.mounts {
+            let propagation = translate_cri_mount_propagation(m.propagation)?;
+            ext_mounts.push(ExternalMount {
                 source: m.host_path.clone(),
                 destination: m.container_path.clone(),
                 read_only: m.readonly,
                 virtio_fs_dax: false,
-            })
-            .collect();
+                propagation,
+            });
+        }
         let ext_req = ExternalSandboxRequest {
             sandbox_id: container_id.clone(),
             image_ref,
@@ -664,22 +990,31 @@ impl RuntimeService for BoasabaCriRuntimeService {
                 .get("ibitus.io/trust-attestation-b64")
                 .cloned(),
         };
-        let mut alloc =
-            translate_child_allocate(self.state.client.translator(), &ext_req, &parent_id)
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        if let Some(ref mut spec) = alloc.spec {
-            for (pm, cm) in spec.mounts.iter_mut().zip(cfg.mounts.iter()) {
-                pm.propagation = cm.propagation;
-            }
-            let is_microvm = matches!(
-                spec.tier,
-                x if x == quatiara::v0::CotisTier::MicrovmEphemeral as i32
-                    || x == quatiara::v0::CotisTier::MicrovmStateful as i32
-            );
-            quatiara::validation::validate_private_mounts(&spec.mounts, is_microvm)
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let alloc = translate_child_allocate(self.state.client.translator(), &ext_req, &parent_id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let alloc_resp = self
+            .state
+            .cotis_client()
+            .allocate_cotis(alloc)
+            .await?
+            .into_inner();
+        let echoed_parent = alloc_resp
+            .cotis
+            .and_then(|c| c.spec)
+            .map(|s| s.parent_cotis_id)
+            .unwrap_or_default();
+        if echoed_parent != parent_id {
+            let _ = self
+                .state
+                .cotis_client()
+                .free_cotis(FreeCotisRequest {
+                    cotis_id: container_id.clone(),
+                })
+                .await;
+            return Err(Status::unimplemented(
+                "remote node dropped parent_cotis_id (Nested Cotes requires IbitusOS >= v0.3.0)",
+            ));
         }
-        let _ = self.state.cotis_client().allocate_cotis(alloc).await?;
         if let Ok(mut guard) = self.state.containers.lock() {
             guard.insert(
                 container_id.clone(),
@@ -695,6 +1030,7 @@ impl RuntimeService for BoasabaCriRuntimeService {
                 },
             );
         }
+        self.state.persist_state();
         Ok(Response::new(CreateContainerResponse { container_id }))
     }
 
@@ -703,6 +1039,7 @@ impl RuntimeService for BoasabaCriRuntimeService {
         request: Request<StartContainerRequest>,
     ) -> Result<Response<StartContainerResponse>, Status> {
         let cotis_id = request.into_inner().container_id;
+        validate_sandbox_id(&cotis_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let _ = self
             .state
             .cotis_client()
@@ -716,6 +1053,8 @@ impl RuntimeService for BoasabaCriRuntimeService {
         request: Request<StopContainerRequest>,
     ) -> Result<Response<StopContainerResponse>, Status> {
         let req = request.into_inner();
+        validate_sandbox_id(&req.container_id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let grace = u32::try_from(req.timeout.clamp(0, 300)).unwrap_or(5);
         match self
             .state
@@ -736,6 +1075,7 @@ impl RuntimeService for BoasabaCriRuntimeService {
         request: Request<RemoveContainerRequest>,
     ) -> Result<Response<RemoveContainerResponse>, Status> {
         let id = request.into_inner().container_id;
+        validate_sandbox_id(&id).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let _ = self.state.client.stop_pod_sandbox(&id, 1).await;
         match self.state.client.remove_pod_sandbox(&id).await {
             Ok(_) => {}
@@ -745,6 +1085,7 @@ impl RuntimeService for BoasabaCriRuntimeService {
         if let Ok(mut guard) = self.state.containers.lock() {
             guard.remove(&id);
         }
+        self.state.persist_state();
         Ok(Response::new(RemoveContainerResponse {}))
     }
 
@@ -816,6 +1157,7 @@ impl RuntimeService for BoasabaCriRuntimeService {
         request: Request<ContainerStatusRequest>,
     ) -> Result<Response<ContainerStatusResponse>, Status> {
         let id = request.into_inner().container_id;
+        validate_sandbox_id(&id).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let rec = self
             .state
             .cotis_client()
@@ -867,6 +1209,8 @@ impl RuntimeService for BoasabaCriRuntimeService {
         request: Request<UpdateContainerResourcesRequest>,
     ) -> Result<Response<UpdateContainerResourcesResponse>, Status> {
         let req = request.into_inner();
+        validate_sandbox_id(&req.container_id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let limits = req.linux.ok_or_else(|| {
             Status::invalid_argument("UpdateContainerResourcesRequest.linux is required")
         })?;
@@ -895,10 +1239,12 @@ impl RuntimeService for BoasabaCriRuntimeService {
         &self,
         request: Request<ReopenContainerLogRequest>,
     ) -> Result<Response<ReopenContainerLogResponse>, Status> {
+        let id = request.into_inner().container_id;
+        validate_sandbox_id(&id).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let _ = self
             .state
             .client
-            .get_cotis(&request.into_inner().container_id)
+            .get_cotis(&id)
             .await
             .map_err(map_bridge_err)?;
         Ok(Response::new(ReopenContainerLogResponse {}))
@@ -998,6 +1344,7 @@ impl RuntimeService for BoasabaCriRuntimeService {
         request: Request<ContainerStatsRequest>,
     ) -> Result<Response<ContainerStatsResponse>, Status> {
         let id = request.into_inner().container_id;
+        validate_sandbox_id(&id).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let st = self
             .state
             .client
@@ -1058,6 +1405,7 @@ impl RuntimeService for BoasabaCriRuntimeService {
         request: Request<PodSandboxStatsRequest>,
     ) -> Result<Response<PodSandboxStatsResponse>, Status> {
         let id = request.into_inner().pod_sandbox_id;
+        validate_sandbox_id(&id).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let parent_st = self
             .state
             .client
@@ -1162,6 +1510,7 @@ impl RuntimeService for BoasabaCriRuntimeService {
         {
             *guard = net.pod_cidr;
         }
+        self.state.persist_state();
         Ok(Response::new(UpdateRuntimeConfigResponse {}))
     }
 
@@ -1223,9 +1572,10 @@ impl RuntimeService for BoasabaCriRuntimeService {
 }
 
 fn convert_image_record(img: quatiara::v0::ImageRecord) -> Image {
-    let repo_digest = format!("{}@sha256:{}", img.image_ref, img.digest_sha256);
+    let hex = normalize_sha256_hex(&img.digest_sha256);
+    let repo_digest = format_repo_digest(&img.image_ref, hex);
     Image {
-        id: format!("sha256:{}", img.digest_sha256),
+        id: format!("sha256:{hex}"),
         repo_tags: vec![img.image_ref.clone()],
         repo_digests: vec![repo_digest],
         size: img.size_bytes,
@@ -1251,6 +1601,7 @@ impl ImageService for BoasabaCriImageService {
             .and_then(|f| f.image)
             .map(|i| i.image)
             .unwrap_or_default();
+        let needle_hex = normalize_sha256_hex(&needle);
         let records = self
             .state
             .storage_client()
@@ -1260,7 +1611,11 @@ impl ImageService for BoasabaCriImageService {
             .images;
         let images = records
             .into_iter()
-            .filter(|r| needle.is_empty() || r.image_ref == needle || r.digest_sha256 == needle)
+            .filter(|r| {
+                needle.is_empty()
+                    || r.image_ref == needle
+                    || normalize_sha256_hex(&r.digest_sha256) == needle_hex
+            })
             .map(convert_image_record)
             .collect();
         Ok(Response::new(CriListImagesResponse { images }))
@@ -1280,6 +1635,7 @@ impl ImageService for BoasabaCriImageService {
                 "ImageStatusRequest.image is required",
             ));
         }
+        let needle_hex = normalize_sha256_hex(&needle);
         let records = self
             .state
             .storage_client()
@@ -1289,11 +1645,7 @@ impl ImageService for BoasabaCriImageService {
             .images;
         let matched = records
             .into_iter()
-            .find(|r| {
-                r.image_ref == needle
-                    || r.digest_sha256 == needle
-                    || format!("sha256:{}", r.digest_sha256) == needle
-            })
+            .find(|r| r.image_ref == needle || normalize_sha256_hex(&r.digest_sha256) == needle_hex)
             .map(convert_image_record);
         Ok(Response::new(ImageStatusResponse {
             image: matched,
@@ -1311,25 +1663,20 @@ impl ImageService for BoasabaCriImageService {
             .map(|i| i.image)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Status::invalid_argument("PullImageRequest.image is required"))?;
+        let expected_digest_sha256 = extract_pinned_digest(&image_ref)?;
         let pulled = self
             .state
             .storage_client()
             .pull_image(PullImageRequest {
                 image_ref: image_ref.clone(),
-                expected_digest_sha256: String::new(),
+                expected_digest_sha256,
                 cosign_policy: None,
             })
             .await?
             .into_inner()
             .image;
         let resolved = pulled
-            .map(|i| {
-                if i.digest_sha256.is_empty() {
-                    i.image_ref
-                } else {
-                    format!("{}@sha256:{}", i.image_ref, i.digest_sha256)
-                }
-            })
+            .map(|i| format_repo_digest(&i.image_ref, &i.digest_sha256))
             .unwrap_or(image_ref);
         Ok(Response::new(CriPullImageResponse {
             image_ref: resolved,
@@ -1340,21 +1687,18 @@ impl ImageService for BoasabaCriImageService {
         &self,
         request: Request<RemoveImageRequest>,
     ) -> Result<Response<RemoveImageResponse>, Status> {
-        let _image = request
+        let image_ref = request
             .into_inner()
             .image
+            .map(|i| i.image)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| Status::invalid_argument("RemoveImageRequest.image is required"))?;
-        let _ = self
-            .state
-            .storage_client()
-            .prune_images(PruneImagesRequest {
-                unused_only: true,
-                min_age_seconds: 0,
-                target_reclaim_bytes: 0,
-                high_threshold_percent: 0,
-                low_threshold_percent: 0,
-            })
-            .await?;
+        validate_image_ref(&image_ref).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        self.state
+            .client
+            .remove_image(&image_ref)
+            .await
+            .map_err(map_bridge_err)?;
         Ok(Response::new(RemoveImageResponse {}))
     }
 
@@ -1410,5 +1754,168 @@ impl ImageService for BoasabaCriImageService {
             }
             Err(status) => Err(status),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_digests_translates_mount_propagation_and_validates_ports() {
+        let hex_ok = "a".repeat(64);
+        let with_prefix = format!("sha256:{hex_ok}");
+        assert_eq!(normalize_sha256_hex(&with_prefix), hex_ok);
+        assert_eq!(normalize_sha256_hex(&hex_ok), hex_ok);
+
+        let pinned_ref = format!("registry.internal/app@sha256:{hex_ok}");
+        assert_eq!(extract_pinned_digest(&pinned_ref).unwrap(), hex_ok);
+        assert_eq!(
+            extract_pinned_digest("registry.internal/app:1").unwrap(),
+            ""
+        );
+        assert!(extract_pinned_digest("registry.internal/app@sha512:abc").is_err());
+        assert!(extract_pinned_digest("registry.internal/app@sha256:bad").is_err());
+        assert!(extract_pinned_digest("registry.internal/../app:1").is_err());
+
+        // Never double sha256: or @sha256:.
+        assert_eq!(format_repo_digest(&pinned_ref, &with_prefix), pinned_ref);
+        assert_eq!(
+            format_repo_digest("registry.internal/app:1", &with_prefix),
+            format!("registry.internal/app:1@sha256:{hex_ok}")
+        );
+        let rec = convert_image_record(quatiara::v0::ImageRecord {
+            image_ref: pinned_ref.clone(),
+            digest_sha256: with_prefix,
+            size_bytes: 42,
+            ..Default::default()
+        });
+        assert_eq!(rec.id, format!("sha256:{hex_ok}"));
+        assert_eq!(rec.repo_digests, vec![pinned_ref]);
+
+        // CRI MountPropagation -> Quatiara MountPropagation enum values.
+        assert_eq!(
+            translate_cri_mount_propagation(
+                crate::cri_v1::proto::MountPropagation::PropagationPrivate as i32
+            )
+            .unwrap(),
+            quatiara::v0::MountPropagation::Private as i32
+        );
+        assert_eq!(
+            translate_cri_mount_propagation(
+                crate::cri_v1::proto::MountPropagation::PropagationHostToContainer as i32
+            )
+            .unwrap(),
+            quatiara::v0::MountPropagation::Rslave as i32
+        );
+        assert_eq!(
+            translate_cri_mount_propagation(
+                crate::cri_v1::proto::MountPropagation::PropagationBidirectional as i32
+            )
+            .unwrap(),
+            quatiara::v0::MountPropagation::Rshared as i32
+        );
+        assert!(translate_cri_mount_propagation(99).is_err());
+
+        // Forward ports: valid, empty, zero, duplicate, > MAX_FORWARD_PORTS.
+        assert_eq!(validate_forward_ports(&[80, 443]).unwrap(), vec![80, 443]);
+        assert!(validate_forward_ports(&[]).is_err());
+        assert!(validate_forward_ports(&[0]).is_err());
+        assert!(validate_forward_ports(&[80, 80]).is_err());
+        let too_many: Vec<i32> = (1..=33).collect();
+        assert!(validate_forward_ports(&too_many).is_err());
+    }
+
+    #[tokio::test]
+    async fn persists_and_reloads_cri_state_and_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("cri-state.json");
+        let ep = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let client = BoasabaClient::from_channel(ep);
+        let reg = Arc::new(StreamingRegistry::default());
+        let addr: SocketAddr = "127.0.0.1:10250".parse().unwrap();
+
+        let state = BoasabaCriState::new(client.clone(), Arc::clone(&reg), addr, "ibitus-oci")
+            .with_state_path(state_path.clone())
+            .unwrap();
+        state.sandboxes.lock().unwrap().insert(
+            "pod-1".to_owned(),
+            SandboxMeta {
+                metadata: Some(PodSandboxMetadata {
+                    name: "web".to_owned(),
+                    uid: "u1".to_owned(),
+                    namespace: "default".to_owned(),
+                    attempt: 0,
+                }),
+                labels: HashMap::from([("app".to_owned(), "web".to_owned())]),
+                annotations: HashMap::new(),
+                runtime_handler: "ibitus-oci".to_owned(),
+                created_at_ns: 123,
+            },
+        );
+        state.containers.lock().unwrap().insert(
+            "ctr-1".to_owned(),
+            ContainerMeta {
+                pod_sandbox_id: "pod-1".to_owned(),
+                metadata: Some(crate::cri_v1::proto::ContainerMetadata {
+                    name: "nginx".to_owned(),
+                    attempt: 0,
+                }),
+                labels: HashMap::new(),
+                annotations: HashMap::new(),
+                image: Some(ImageSpec {
+                    image: "registry.internal/web:1".to_owned(),
+                    ..Default::default()
+                }),
+                log_path: "/var/log/ctr-1.log".to_owned(),
+                mounts: vec![crate::cri_v1::proto::Mount {
+                    container_path: "/data".to_owned(),
+                    host_path: "/var/lib/ibitus/volumes/d".to_owned(),
+                    readonly: true,
+                    selinux_relabel: false,
+                    propagation: 1,
+                }],
+                created_at_ns: 456,
+            },
+        );
+        *state.pod_cidr.lock().unwrap() = "10.244.0.0/16".to_owned();
+        state.persist_state();
+        assert_eq!(
+            fs::metadata(&state_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let reloaded = BoasabaCriState::new(client.clone(), Arc::clone(&reg), addr, "ibitus-oci")
+            .with_state_path(state_path.clone())
+            .unwrap();
+        assert_eq!(
+            reloaded
+                .sandboxes
+                .lock()
+                .unwrap()
+                .get("pod-1")
+                .unwrap()
+                .created_at_ns,
+            123
+        );
+        assert_eq!(
+            reloaded
+                .containers
+                .lock()
+                .unwrap()
+                .get("ctr-1")
+                .unwrap()
+                .pod_sandbox_id,
+            "pod-1"
+        );
+        assert_eq!(*reloaded.pod_cidr.lock().unwrap(), "10.244.0.0/16");
+
+        let sym = dir.path().join("sym-state.json");
+        std::os::unix::fs::symlink(&state_path, &sym).unwrap();
+        assert!(
+            BoasabaCriState::new(client, reg, addr, "ibitus-oci")
+                .with_state_path(sym)
+                .is_err()
+        );
     }
 }

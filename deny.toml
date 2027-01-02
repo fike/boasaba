@@ -30,6 +30,9 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
+deny = [
+    { crate = "ring", reason = "Use aws-lc-rs for PQ-TLS 1.3 and Ed25519 consistency across Ibitus" },
+]
 
 [sources]
 unknown-registry = "deny"

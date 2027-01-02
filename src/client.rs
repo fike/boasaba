@@ -12,8 +12,8 @@ use quatiara::v0::{
     GetStorageDiskUsageRequest, GetStorageDiskUsageResponse, GetTopologyRequest,
     GetTopologyResponse, HotplugResourcesRequest, ImageRecord, ListCotesRequest,
     ListCotisStatsRequest, ListImagesRequest, PruneImagesRequest, PruneImagesResponse,
-    PullImageRequest, PullImageResponse, ResourceLimits, StartCotisRequest, StopCotisRequest,
-    exec_cotis_input, exec_cotis_output,
+    PullImageRequest, PullImageResponse, RemoveImageRequest, RemoveImageResponse, ResourceLimits,
+    StartCotisRequest, StopCotisRequest, exec_cotis_input, exec_cotis_output,
 };
 use rustls::ClientConfig;
 use thiserror::Error;
@@ -25,8 +25,8 @@ const MAX_EXEC_SYNC_OUTPUT_BYTES: usize = 1024 * 1024;
 
 pub use quatiara::transport::{
     ClientTlsOptions, GatewayEndpoint as BoasabaEndpoint, MtlsClientMaterials,
-    ReloadableClientCertResolver, ServerVerificationMode, TransportError, TransportTimeouts,
-    expected_oquenad_spiffe,
+    ReloadableClientCertResolver, ReloadableMtlsClient, ReloadableRootCertStore,
+    ServerVerificationMode, TransportError, TransportTimeouts, expected_oquenad_spiffe,
 };
 
 use crate::cri::{
@@ -83,6 +83,21 @@ pub fn build_mtls_client_config(
     build_mtls_client_config_with_options(materials, trust_domain, ClientTlsOptions::default())
 }
 
+/// Builds a TLS 1.3 `rustls::ClientConfig` with reloadable client X.509-SVID and CA root store
+/// handles for zero-downtime certificate rotation.
+pub fn build_mtls_client_config_reloadable(
+    materials: &MtlsClientMaterials,
+    trust_domain: &str,
+    options: ClientTlsOptions,
+) -> Result<ReloadableMtlsClient, BoasabaClientError> {
+    let expected = expected_oquenad_spiffe(trust_domain)?;
+    Ok(
+        quatiara::transport::build_mtls_client_config_reloadable_all(
+            materials, &expected, options,
+        )?,
+    )
+}
+
 /// Builds a TLS 1.3 `rustls::ClientConfig` with explicit post-quantum and server verification mode
 /// options (including [`ServerVerificationMode::SpiffeOnly`] for pure URI-SAN SPIRE X.509-SVIDs).
 pub fn build_mtls_client_config_with_options(
@@ -90,9 +105,7 @@ pub fn build_mtls_client_config_with_options(
     trust_domain: &str,
     options: ClientTlsOptions,
 ) -> Result<Arc<ClientConfig>, BoasabaClientError> {
-    let expected = expected_oquenad_spiffe(trust_domain)?;
-    let (cfg, _) =
-        quatiara::transport::build_mtls_client_config_reloadable(materials, &expected, options)?;
+    let (cfg, _, _) = build_mtls_client_config_reloadable(materials, trust_domain, options)?;
     Ok(cfg)
 }
 
@@ -114,6 +127,27 @@ impl BoasabaClient {
         let channel =
             quatiara::transport::connect_mtls_channel(target, client_tls, sni_override, timeouts)
                 .await?;
+        Ok(Self {
+            channel,
+            translator: DefaultCriTranslator::default(),
+        })
+    }
+
+    /// Lazily constructs a PQ-TLS 1.3 mTLS client with HTTP/2 + TCP keepalives so daemons start
+    /// cleanly and recover automatically across `oquenad` restarts.
+    pub fn connect_lazy(
+        target: &BoasabaEndpoint,
+        client_tls: Arc<ClientConfig>,
+        sni_override: Option<&str>,
+        timeouts: TransportTimeouts,
+    ) -> Result<Self, BoasabaClientError> {
+        let channel = quatiara::transport::connect_mtls_channel_lazy(
+            target,
+            client_tls,
+            sni_override,
+            timeouts,
+            Some(timeouts.rpc),
+        )?;
         Ok(Self {
             channel,
             translator: DefaultCriTranslator::default(),
@@ -384,6 +418,23 @@ impl BoasabaClient {
                 cosign_policy: None,
             })
             .await?
+            .into_inner();
+        Ok(resp)
+    }
+
+    /// Removes a single OCI image reference via `StorageService.RemoveImage` (`v0.3.0` RPC;
+    /// skew-classified on `v0.2.0`).
+    pub async fn remove_image(
+        &self,
+        image_ref: &str,
+    ) -> Result<RemoveImageResponse, BoasabaClientError> {
+        crate::cri::validate_image_ref(image_ref)?;
+        let resp = StorageServiceClient::new(self.channel.clone())
+            .remove_image(RemoveImageRequest {
+                image_ref: image_ref.to_owned(),
+            })
+            .await
+            .map_err(|s| crate::cri_v1::skew::classify_v030_rpc_status("RemoveImage", s))?
             .into_inner();
         Ok(resp)
     }

@@ -13,8 +13,9 @@ pub mod tier_mapper;
 
 pub use client::{
     BoasabaClient, BoasabaClientError, BoasabaEndpoint, ClientTlsOptions, MtlsClientMaterials,
-    ReloadableClientCertResolver, ServerVerificationMode, TransportError, TransportTimeouts,
-    build_mtls_client_config, build_mtls_client_config_with_options, expected_oquenad_spiffe,
+    ReloadableClientCertResolver, ReloadableRootCertStore, ServerVerificationMode, TransportError,
+    TransportTimeouts, build_mtls_client_config, build_mtls_client_config_reloadable,
+    build_mtls_client_config_with_options, expected_oquenad_spiffe,
 };
 pub use cri::{
     BridgeError, DEFAULT_ATTESTATION_KEY_ID, DEFAULT_ATTESTATION_SCOPE, DEFAULT_ATTESTATION_TTL_MS,

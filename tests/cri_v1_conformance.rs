@@ -47,6 +47,7 @@ use quatiara::v0::{
     ListSystemCotesResponse, ListVolumesRequest, ListVolumesResponse, PortForwardCotisInput,
     PortForwardCotisOutput, PruneImagesRequest, PruneImagesResponse,
     PullImageRequest as QPullImageRequest, PullImageResponse, RebootRequest, RebootResponse,
+    RemoveImageRequest as QRemoveImageRequest, RemoveImageResponse as QRemoveImageResponse,
     ResetNodeRequest, ResetNodeResponse, RestoreCotisRequest, RestoreCotisResponse,
     ShutdownRequest, ShutdownResponse, SnapshotCotisRequest, SnapshotCotisResponse,
     StartCotisRequest, StartCotisResponse, StopCotisRequest, StopCotisResponse,
@@ -360,6 +361,17 @@ impl StorageService for FullMockNode {
     ) -> Result<Response<ListImagesResponse>, Status> {
         let images = self.images.lock().unwrap().values().cloned().collect();
         Ok(Response::new(ListImagesResponse { images }))
+    }
+    async fn remove_image(
+        &self,
+        req: Request<QRemoveImageRequest>,
+    ) -> Result<Response<QRemoveImageResponse>, Status> {
+        let image_ref = req.into_inner().image_ref;
+        let removed = self.images.lock().unwrap().remove(&image_ref);
+        Ok(Response::new(QRemoveImageResponse {
+            removed: removed.is_some(),
+            removed_digest_sha256: removed.map(|r| r.digest_sha256).unwrap_or_default(),
+        }))
     }
     async fn prune_images(
         &self,
